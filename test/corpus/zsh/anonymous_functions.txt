@@ -1,0 +1,145 @@
+================================================================================
+Anonymous function invocation argument
+================================================================================
+
+() { print -r -- "$1"; } one
+
+--------------------------------------------------------------------------------
+
+(program
+  (function_definition
+    body: (compound_statement
+      (command
+        name: (command_name (word))
+        argument: (word)
+        argument: (word)
+        argument: (string (variable_ref (special_variable_name)))))
+    argument: (word)))
+
+================================================================================
+Upstream zsh C04funcdef anonymous invocation arguments and following commands
+================================================================================
+
+() { print This has arguments $*; } of all sorts; print After the function
+function { print More stuff $*; } and why not; print Yet more
+
+--------------------------------------------------------------------------------
+
+(program
+  (function_definition
+    body: (compound_statement
+      (command
+        name: (command_name (word))
+        argument: (word)
+        argument: (word)
+        argument: (word)
+        argument: (variable_ref (special_variable_name))))
+    argument: (word)
+    argument: (word)
+    argument: (word))
+  (command
+    name: (command_name (word))
+    argument: (word)
+    argument: (word)
+    argument: (word))
+  (function_definition
+    body: (compound_statement
+      (command
+        name: (command_name (word))
+        argument: (word)
+        argument: (word)
+        argument: (variable_ref (special_variable_name))))
+    argument: (word)
+    argument: (word)
+    argument: (word))
+  (command
+    name: (command_name (word))
+    argument: (word)
+    argument: (word)))
+
+================================================================================
+Keyword anonymous function invocation arguments
+================================================================================
+
+function { :; } one two
+function () { :; } three
+
+--------------------------------------------------------------------------------
+
+(program
+  (function_definition
+    body: (compound_statement
+      (command name: (command_name (word))))
+    argument: (word)
+    argument: (word))
+  (function_definition
+    body: (compound_statement
+      (command name: (command_name (word))))
+    argument: (word)))
+
+================================================================================
+Anonymous invocation arguments around a redirect
+================================================================================
+
+() { :; } one >out two
+() { :; } >out one
+
+--------------------------------------------------------------------------------
+
+(program
+  (function_definition
+    body: (compound_statement
+      (command name: (command_name (word))))
+    argument: (word)
+    redirect: (file_redirect destination: (word))
+    argument: (word))
+  (function_definition
+    body: (compound_statement
+      (command name: (command_name (word))))
+    redirect: (file_redirect destination: (word))
+    argument: (word)))
+
+================================================================================
+Anonymous invocation expansion and executable ownership
+================================================================================
+
+() { :; } "two words" $value $(print three)
+
+--------------------------------------------------------------------------------
+
+(program
+  (function_definition
+    body: (compound_statement
+      (command name: (command_name (word))))
+    argument: (string (string_content))
+    argument: (variable_ref (simple_variable_name))
+    argument: (command_substitution
+      (command
+        name: (command_name (word))
+        argument: (word)))))
+
+================================================================================
+Anonymous invocation followed by another statement
+================================================================================
+
+() { :; } one
+print next
+() { :; } two; print last
+
+--------------------------------------------------------------------------------
+
+(program
+  (function_definition
+    body: (compound_statement
+      (command name: (command_name (word))))
+    argument: (word))
+  (command
+    name: (command_name (word))
+    argument: (word))
+  (function_definition
+    body: (compound_statement
+      (command name: (command_name (word))))
+    argument: (word))
+  (command
+    name: (command_name (word))
+    argument: (word)))

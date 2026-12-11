@@ -1,5 +1,10 @@
 ; Scopes
-(function_definition) @local.scope
+(function_definition
+  name: (_)) @local.scope
+
+(function_definition
+  !name
+  body: (_) @local.scope)
 
 ; Definitions
 (variable_assignment

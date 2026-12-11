@@ -10,6 +10,22 @@
 
 #define DEBUG 0
 
+// ASCII has fixed classifications in every supported locale. Keep locale-aware
+// behavior for non-ASCII input without paying for it on ordinary shell text.
+static inline bool is_space(int32_t c) {
+    return (uint32_t)c < 128 ? c == ' ' || (c >= '\t' && c <= '\r')
+                            : iswspace(c);
+}
+
+static inline bool is_alpha(int32_t c) {
+    return (uint32_t)c < 128 ? (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                            : iswalpha(c);
+}
+
+static inline bool is_alnum(int32_t c) {
+    return (uint32_t)c < 128 ? is_alpha(c) || (c >= '0' && c <= '9') : iswalnum(c);
+}
+
 enum TokenType {
     HEREDOC_START,
     SIMPLE_HEREDOC_BODY,
@@ -77,6 +93,14 @@ enum TokenType {
     MODIFIER_OTHER, // :fs#a#b# :F:2:s/a/b/ :s#a#b#: a modifier read whole
     BRACE_ELSE,     // `} else` of a short if, one token
     BRACE_ELIF,     // `} elif` of a short if, one token
+    ANONYMOUS_FUNCTION_BODY_END,
+    GLOB_QUALIFIER_EXEC,
+    GLOB_QUALIFIER_PREFIX,
+    IMMEDIATE_ZSH_EXTENDED_GLOB_FLAGS,
+    EMPTY_SUBSTITUTION_PATTERN,
+    HEREDOC_SEQUENCE_END,
+    GLOB_QUALIFIER_BODY_END,
+    GLOB_QUALIFIER_BODY_START,
     ERROR_RECOVERY,
 };
 
@@ -148,6 +172,14 @@ const char *TokenNames[] = {
     "MODIFIER_OTHER",
     "BRACE_ELSE",
     "BRACE_ELIF",
+    "ANONYMOUS_FUNCTION_BODY_END",
+    "GLOB_QUALIFIER_EXEC",
+    "GLOB_QUALIFIER_PREFIX",
+    "IMMEDIATE_ZSH_EXTENDED_GLOB_FLAGS",
+    "EMPTY_SUBSTITUTION_PATTERN",
+    "HEREDOC_SEQUENCE_END",
+    "GLOB_QUALIFIER_BODY_END",
+    "GLOB_QUALIFIER_BODY_START",
     "ERROR_RECOVERY",
 };
 #endif
@@ -172,6 +204,7 @@ typedef enum {
     CTX_RAW_STRING = 11,     // '...' string context
     CTX_SUBSCRIPT = 12,      // a[...] subscript (not an arithmetic expression)
     CTX_MODIFIER_SUBST = 13, // $x:s/a/b/ outside ${...}, until SUBST_END
+    CTX_GLOB_QUALIFIER = 14, // e{...} code, with a brace aliased to a ')' token
 } context_type_t;
 
 const char *ContextNames[] = {
@@ -191,12 +224,14 @@ const char *ContextNames[] = {
     "CTX_RAW_STRING",                   // '...' string context
     "CTX_SUBSCRIPT",
     "CTX_MODIFIER_SUBST",
+    "CTX_GLOB_QUALIFIER",
 };
 
 typedef struct {
     bool is_raw;
     bool started;
     bool allows_indent;
+    uint32_t context_depth;
     String delimiter;
     String current_leading_word;
 } Heredoc;
@@ -206,6 +241,7 @@ typedef struct {
         .is_raw = false,                                                       \
         .started = false,                                                      \
         .allows_indent = false,                                                \
+        .context_depth = 0,                                                    \
         .delimiter = array_new(),                                              \
         .current_leading_word = array_new(),                                   \
     };
@@ -223,6 +259,8 @@ typedef struct {
     bool just_exited_string;        // Track if we just exited a string context
     bool just_newline;              // Track if we just handled newline
     bool saw_pipe_in_case; // Track if | was seen in current case arm pattern
+    bool heredoc_overflow;
+    bool qualifier_body_closed;
     Array(Heredoc) heredocs;
 } Scanner;
 
@@ -389,7 +427,7 @@ static inline bool in_test_command(Scanner *scanner) {
 static inline void skip(TSLexer *lexer) { lexer->advance(lexer, true); }
 
 static inline void skip_ws(TSLexer *lexer) {
-    while (iswspace(lexer->lookahead) && lexer->lookahead != '\n' &&
+    while (is_space(lexer->lookahead) && lexer->lookahead != '\n' &&
            !lexer->eof(lexer)) {
 #if DEBUG
         fprintf(stderr, "WARNING skip_ws skipping space");
@@ -398,7 +436,7 @@ static inline void skip_ws(TSLexer *lexer) {
     }
 }
 static inline void skip_wsnl(TSLexer *lexer) {
-    while (iswspace(lexer->lookahead) && !lexer->eof(lexer)) {
+    while (is_space(lexer->lookahead) && !lexer->eof(lexer)) {
 #if DEBUG
         fprintf(stderr, "WARNING skip_wsnl skipping space");
 #endif
@@ -410,7 +448,7 @@ static inline void skip_wsnl(TSLexer *lexer) {
 // line)
 static inline void skip_wsnl_continuation(TSLexer *lexer) {
     for (;;) {
-        while (iswspace(lexer->lookahead) && !lexer->eof(lexer)) {
+        while (is_space(lexer->lookahead) && !lexer->eof(lexer)) {
             skip(lexer);
         }
         if (lexer->lookahead == '\\') {
@@ -475,7 +513,7 @@ static bool scan_modifier_other(TSLexer *lexer) {
     } else if (lexer->lookahead == 'F') {
         lexer->advance(lexer, false);
         int32_t d = lexer->lookahead;
-        if (lexer->eof(lexer) || iswalnum(d) || iswspace(d)) {
+        if (lexer->eof(lexer) || is_alnum(d) || is_space(d)) {
             return false;
         }
         lexer->advance(lexer, false);
@@ -501,7 +539,7 @@ static bool scan_modifier_other(TSLexer *lexer) {
     }
     lexer->advance(lexer, false);
     int32_t d = lexer->lookahead;
-    if (lexer->eof(lexer) || iswalnum(d) || iswspace(d) || d == '}' ||
+    if (lexer->eof(lexer) || is_alnum(d) || is_space(d) || d == '}' ||
         (d == '/' && !repeat)) {
         return false; // :s/../../ alone is the grammar's own token
     }
@@ -511,7 +549,7 @@ static bool scan_modifier_other(TSLexer *lexer) {
     }
     // The replacement runs to the next delimiter, or the end of the word.
     while (!lexer->eof(lexer) && lexer->lookahead != d &&
-           !iswspace(lexer->lookahead) && lexer->lookahead != '}' &&
+           !is_space(lexer->lookahead) && lexer->lookahead != '}' &&
            lexer->lookahead != '"') {
         if (lexer->lookahead == '\\') {
             lexer->advance(lexer, false);
@@ -532,7 +570,7 @@ static bool scan_modifier_other(TSLexer *lexer) {
 static bool scan_function_name(TSLexer *lexer) {
     for (;;) {
         int32_t c = lexer->lookahead;
-        if (lexer->eof(lexer) || iswspace(c) || c == '(' || c == ')' ||
+        if (lexer->eof(lexer) || is_space(c) || c == '(' || c == ')' ||
             c == '<' || c == '>' || c == ';' || c == '&' || c == '|' ||
             c == '\'' || c == '"' || c == '`' || c == '$' || c == '\\' ||
             c == '{' || c == '}' || c == '[' || c == ']') {
@@ -563,6 +601,18 @@ static bool scan_function_name(TSLexer *lexer) {
 // starts right where the name ended: tokens the internal lexer produces in
 // between can't clear it (`zformat ... $h s:"$x"`), so the column tells.
 static inline void note_variable_name(Scanner *scanner, TSLexer *lexer) {
+    // Only these characters use the adjacency flag. Computing a column can
+    // rescan the entire line after parser lookahead, so ordinary references
+    // such as "$x" must not request it.
+    // Inside a parameter, CONCAT already treats '[' as a subscript opener
+    // independently of this flag. Avoid rescanning the line for ${a[...]}.
+    if ((lexer->lookahead != ':' && lexer->lookahead != '[' &&
+         lexer->lookahead != '#' && lexer->lookahead != '%') ||
+        (lexer->lookahead == '[' && in_parameter_expansion(scanner) &&
+         !in_pattern_context(scanner))) {
+        scanner->just_returned_variable_name = false;
+        return;
+    }
     uint32_t col = lexer->get_column(lexer);
     scanner->just_returned_variable_name = true;
     scanner->variable_name_col = col > 0xffff ? 0xffff : (uint16_t)col;
@@ -615,14 +665,30 @@ static inline void reset(Scanner *scanner) {
     // the rest of the parse. Dropping it back to 0 here makes a reset
     // actually restore the scanner to a serializable state.
     scanner->heredocs.size = 0;
+    scanner->heredoc_overflow = false;
+    scanner->qualifier_body_closed = false;
 #if DEBUG
     fprintf(stderr, "DEBUG: Reset done - heredocs.size after=%u %u\n",
             scanner->heredocs.size, scanner->context_stack.size);
 #endif
 }
 
+// Losing a pending queue would let later bodies masquerade as ordinary source.
+// A one-byte state cannot be confused with the normal fifteen-byte header.
+static unsigned serialize_overflow(Scanner *scanner, char *buffer) {
+    if (scanner->heredocs.size > 0 || scanner->heredoc_overflow) {
+        scanner->heredoc_overflow = true;
+        buffer[0] = (char)UINT8_MAX;
+        return 1;
+    }
+    return 0;
+}
+
 static unsigned serialize(Scanner *scanner, char *buffer) {
     uint32_t size = 0;
+    if (scanner->heredoc_overflow) {
+        return serialize_overflow(scanner, buffer);
+    }
 
     // context_stack.size and heredocs.size are each encoded as a single
     // byte below. If either count exceeds what a byte can hold, the header
@@ -634,7 +700,7 @@ static unsigned serialize(Scanner *scanner, char *buffer) {
     // corrupt buffer, consistent with the capacity checks below.
     if (scanner->context_stack.size > UINT8_MAX ||
         scanner->heredocs.size > UINT8_MAX) {
-        return 0;
+        return serialize_overflow(scanner, buffer);
     }
 
     buffer[size++] = (char)scanner->last_glob_paren_depth;
@@ -651,11 +717,12 @@ static unsigned serialize(Scanner *scanner, char *buffer) {
     buffer[size++] = (char)scanner->saw_pipe_in_case;
     buffer[size++] = (char)(scanner->variable_name_col & 0xff);
     buffer[size++] = (char)(scanner->variable_name_col >> 8);
+    buffer[size++] = (char)scanner->qualifier_body_closed;
 
     // Serialize context stack
     for (uint32_t i = 0; i < scanner->context_stack.size; i++) {
         if (size >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
-            return 0;
+            return serialize_overflow(scanner, buffer);
         }
         context_type_t *ctx = array_get(&scanner->context_stack, i);
         buffer[size++] = (char)*ctx;
@@ -663,14 +730,16 @@ static unsigned serialize(Scanner *scanner, char *buffer) {
 
     for (uint32_t i = 0; i < scanner->heredocs.size; i++) {
         Heredoc *heredoc = array_get(&scanner->heredocs, i);
-        if (size + 3 + sizeof(uint32_t) + heredoc->delimiter.size >=
+        if (heredoc->context_depth > UINT8_MAX ||
+            size + 4 + sizeof(uint32_t) + heredoc->delimiter.size >=
             TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
-            return 0;
+            return serialize_overflow(scanner, buffer);
         }
 
         buffer[size++] = (char)heredoc->is_raw;
         buffer[size++] = (char)heredoc->started;
         buffer[size++] = (char)heredoc->allows_indent;
+        buffer[size++] = (char)heredoc->context_depth;
 
         memcpy(&buffer[size], &heredoc->delimiter.size, sizeof(uint32_t));
         size += sizeof(uint32_t);
@@ -690,10 +759,14 @@ static void deserialize(Scanner *scanner, const char *buffer, unsigned length) {
             "ctx_stack=%u\n",
             length, scanner->heredocs.size, scanner->context_stack.size);
 #endif
-    if (length == 0) {
+    if (length == 1 && (uint8_t)buffer[0] == UINT8_MAX) {
+        reset(scanner);
+        scanner->heredoc_overflow = true;
+    } else if (length == 0) {
         reset(scanner);
     } else {
         uint32_t size = 0;
+        scanner->heredoc_overflow = false;
         scanner->last_glob_paren_depth = buffer[size++];
         scanner->ext_was_in_double_quote = buffer[size++];
         scanner->ext_saw_outside_quote = buffer[size++];
@@ -713,6 +786,7 @@ static void deserialize(Scanner *scanner, const char *buffer, unsigned length) {
         scanner->saw_pipe_in_case = buffer[size++];
         scanner->variable_name_col = (uint8_t)buffer[size++];
         scanner->variable_name_col |= (uint16_t)((uint8_t)buffer[size++] << 8);
+        scanner->qualifier_body_closed = buffer[size++];
 
         // Deserialize context stack
         scanner->context_stack.size = 0;
@@ -736,6 +810,7 @@ static void deserialize(Scanner *scanner, const char *buffer, unsigned length) {
             heredoc->is_raw = buffer[size++];
             heredoc->started = buffer[size++];
             heredoc->allows_indent = buffer[size++];
+            heredoc->context_depth = (uint8_t)buffer[size++];
 
             memcpy(&heredoc->delimiter.size, &buffer[size], sizeof(uint32_t));
             size += sizeof(uint32_t);
@@ -773,23 +848,34 @@ static void deserialize(Scanner *scanner, const char *buffer, unsigned length) {
  * POSIX-mandated substitution, and assumes the default value for
  * IFS.
  */
-static bool advance_word(TSLexer *lexer, String *unquoted_word) {
+static bool advance_word(TSLexer *lexer, String *unquoted_word, bool *is_raw) {
     bool empty = true;
-
     int32_t quote = 0;
-    if (lexer->lookahead == '\'' || lexer->lookahead == '"') {
-        quote = lexer->lookahead;
-        advance(lexer);
-    }
-
-    while (lexer->lookahead &&
-           !(quote ? lexer->lookahead == quote || lexer->lookahead == '\r' ||
-                         lexer->lookahead == '\n'
-                   : iswspace(lexer->lookahead))) {
-        if (lexer->lookahead == '\\') {
+    while (lexer->lookahead) {
+        int32_t c = lexer->lookahead;
+        if (c == '\n' || c == '\r' || (!quote && is_space(c))) {
+            break;
+        }
+        if (!quote && (c == '<' || c == '>' || c == '|' || c == '&' || c == ';')) {
+            break;
+        }
+        if ((!quote && (c == '\'' || c == '"')) || c == quote) {
+            quote = quote ? 0 : c;
+            *is_raw = true;
+            empty = false;
+            advance(lexer);
+            continue;
+        }
+        if (c == '\\' && quote != '\'') {
+            *is_raw = true;
             advance(lexer);
             if (!lexer->lookahead) {
                 return false;
+            }
+            if (quote == '"' && lexer->lookahead != '$' &&
+                lexer->lookahead != '`' && lexer->lookahead != '"' &&
+                lexer->lookahead != '\\') {
+                array_push(unquoted_word, '\\');
             }
         }
         empty = false;
@@ -798,11 +884,26 @@ static bool advance_word(TSLexer *lexer, String *unquoted_word) {
     }
     array_push(unquoted_word, '\0');
 
-    if (quote && lexer->lookahead == quote) {
-        advance(lexer);
-    }
+    return !empty && !quote;
+}
 
-    return !empty;
+// Declarations queue within a command scope; nested substitutions drain their
+// own queue while an enclosing document remains suspended.
+static Heredoc *active_heredoc(Scanner *scanner) {
+    for (uint32_t i = 0; i < scanner->heredocs.size; i++) {
+        Heredoc *heredoc = array_get(&scanner->heredocs, i);
+        if (heredoc->context_depth == scanner->context_stack.size) {
+            return heredoc;
+        }
+    }
+    return NULL;
+}
+
+static void finish_heredoc(Scanner *scanner, Heredoc *heredoc) {
+    uint32_t index = (uint32_t)(heredoc - scanner->heredocs.contents);
+    array_delete(&heredoc->current_leading_word);
+    array_delete(&heredoc->delimiter);
+    array_erase(&scanner->heredocs, index);
 }
 
 static inline bool scan_raw_dollar(TSLexer *lexer, const bool *valid_symbols) {
@@ -812,7 +913,7 @@ static inline bool scan_raw_dollar(TSLexer *lexer, const bool *valid_symbols) {
         advance(lexer);
         lexer->result_symbol = RAW_DOLLAR;
         lexer->mark_end(lexer);
-        return iswspace(lexer->lookahead) || lexer->eof(lexer) ||
+        return is_space(lexer->lookahead) || lexer->eof(lexer) ||
                lexer->lookahead == '\"';
     }
 
@@ -820,15 +921,13 @@ static inline bool scan_raw_dollar(TSLexer *lexer, const bool *valid_symbols) {
 }
 
 static bool scan_heredoc_start(Heredoc *heredoc, TSLexer *lexer) {
-    while (iswspace(lexer->lookahead)) {
+    while (is_space(lexer->lookahead)) {
         skip(lexer);
     }
 
     lexer->result_symbol = HEREDOC_START;
-    heredoc->is_raw = lexer->lookahead == '\'' || lexer->lookahead == '"' ||
-                      lexer->lookahead == '\\';
-
-    bool found_delimiter = advance_word(lexer, &heredoc->delimiter);
+    heredoc->is_raw = false;
+    bool found_delimiter = advance_word(lexer, &heredoc->delimiter, &heredoc->is_raw);
     if (!found_delimiter) {
         reset_string(&heredoc->delimiter);
         return false;
@@ -855,23 +954,20 @@ static bool scan_heredoc_end_identifier(Heredoc *heredoc, TSLexer *lexer) {
     return heredoc->delimiter.size == 0
                ? false
                : strcmp(heredoc->current_leading_word.contents,
-                        heredoc->delimiter.contents) == 0;
+                        heredoc->delimiter.contents) == 0 &&
+                     (lexer->lookahead == '\n' || lexer->lookahead == '\r' ||
+                      lexer->eof(lexer));
 }
 
 static bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer,
                                  enum TokenType middle_type,
                                  enum TokenType end_type) {
     bool did_advance = false;
-    Heredoc *heredoc = array_back(&scanner->heredocs);
+    Heredoc *heredoc = active_heredoc(scanner);
 
     for (;;) {
         switch (lexer->lookahead) {
         case '\0': {
-            if (lexer->eof(lexer) && did_advance) {
-                reset_heredoc(heredoc);
-                lexer->result_symbol = end_type;
-                return true;
-            }
             return false;
         }
 
@@ -893,7 +989,7 @@ static bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer,
                 lexer->result_symbol = middle_type;
                 heredoc->started = true;
                 advance(lexer);
-                if (iswalpha(lexer->lookahead) || lexer->lookahead == '{' ||
+                if (is_alpha(lexer->lookahead) || lexer->lookahead == '{' ||
                     lexer->lookahead == '(') {
                     return true;
                 }
@@ -917,7 +1013,7 @@ static bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer,
             }
             did_advance = true;
             if (heredoc->allows_indent) {
-                while (iswspace(lexer->lookahead)) {
+                while (lexer->lookahead == '\t') {
                     advance(lexer);
                 }
             }
@@ -925,9 +1021,7 @@ static bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer,
             lexer->mark_end(lexer);
             if (scan_heredoc_end_identifier(heredoc, lexer)) {
                 if (lexer->result_symbol == HEREDOC_END) {
-                    array_delete(&heredoc->current_leading_word);
-                    array_delete(&heredoc->delimiter);
-                    array_pop(&scanner->heredocs);
+                    finish_heredoc(scanner, heredoc);
                 }
                 return true;
             }
@@ -938,7 +1032,7 @@ static bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer,
             if (lexer->get_column(lexer) == 0) {
                 // an alternative is to check the starting column of the
                 // heredoc body and track that statefully
-                while (iswspace(lexer->lookahead)) {
+                while (heredoc->allows_indent && lexer->lookahead == '\t') {
                     if (did_advance) {
                         advance(lexer);
                     } else {
@@ -1002,7 +1096,7 @@ static bool scan_subscript_flags(TSLexer *lexer, const bool *valid_symbols) {
                             : open == '{' ? '}'
                             : open == '<' ? '>'
                                           : open;
-            if (open == 0 || open == ')' || iswspace(open) ||
+            if (open == 0 || open == ')' || is_space(open) ||
                 lexer->eof(lexer)) {
                 return false;
             }
@@ -1128,7 +1222,7 @@ static bool scan_case_group_pattern(TSLexer *lexer, bool always_group) {
     }
     int32_t n = lexer->lookahead;
     if (!always_group &&
-        (lexer->eof(lexer) || n == 0 || iswspace(n) || n == ';')) {
+        (lexer->eof(lexer) || n == 0 || is_space(n) || n == ';')) {
         return false; // "(pattern)" then blank: the opener form
     }
     return scan_case_pattern_rest(lexer, depth);
@@ -1142,7 +1236,7 @@ static bool scan_case_pattern_rest(TSLexer *lexer, uint32_t depth) {
     for (;;) {
         lexer->mark_end(lexer);
         int32_t c = lexer->lookahead;
-        if (lexer->eof(lexer) || c == 0 || iswspace(c) || c == ';' ||
+        if (lexer->eof(lexer) || c == 0 || is_space(c) || c == ';' ||
             c == '$' || c == '"' || c == '\'' || c == '`') {
             break;
         }
@@ -1179,7 +1273,7 @@ static bool scan_case_pattern_rest(TSLexer *lexer, uint32_t depth) {
 // otherwise the piece ends before it (mark_end, so no backtracking).
 // Plain text is a word, anything with glob characters a glob_pattern.
 static inline bool is_subscript_word_char(int32_t c) {
-    return iswalnum(c) || (c && strchr("_.,:+=@%/-", (int)c) != NULL);
+    return is_alnum(c) || (c && strchr("_.,:+=@%/-", (int)c) != NULL);
 }
 
 static bool scan_subscript_pattern(TSLexer *lexer, const bool *valid_symbols,
@@ -1249,7 +1343,7 @@ static bool scan_default_word(TSLexer *lexer) {
     for (;;) {
         int32_t c = lexer->lookahead;
         if (lexer->eof(lexer) || c == 0 || c == '$' || c == '"' || c == '\'' ||
-            c == '`' || iswspace(c)) {
+            c == '`' || is_space(c)) {
             break;
         }
         if (c == '{') {
@@ -1291,7 +1385,7 @@ static bool scan_test_pattern(Scanner *scanner, TSLexer *lexer,
     *moved = opened > 0;
     for (;;) {
         int32_t c = lexer->lookahead;
-        if (lexer->eof(lexer) || c == 0 || iswspace(c) || c == ']' ||
+        if (lexer->eof(lexer) || c == 0 || is_space(c) || c == ']' ||
             c == '"' || c == '\'' || c == '`' || c == ';') {
             break;
         }
@@ -1302,7 +1396,7 @@ static bool scan_test_pattern(Scanner *scanner, TSLexer *lexer,
             *moved = true;
             advance(lexer);
             int32_t n = lexer->lookahead;
-            if (iswalnum(n) || n == '_' || n == '{' || n == '(' || n == '\'' ||
+            if (is_alnum(n) || n == '_' || n == '{' || n == '(' || n == '\'' ||
                 n == '"' || n == '#' || n == '*' || n == '@' || n == '?' ||
                 n == '$' || n == '!' || n == '-' || n == '+' || n == '~' ||
                 n == '^' || n == '=') {
@@ -1322,7 +1416,7 @@ static bool scan_test_pattern(Scanner *scanner, TSLexer *lexer,
                 *moved = true;
                 advance(lexer);
                 int32_t n = lexer->lookahead;
-                if (!lexer->eof(lexer) && n != 0 && !iswspace(n) && n != ']' &&
+                if (!lexer->eof(lexer) && n != 0 && !is_space(n) && n != ']' &&
                     n != ')' && n != '&' && n != '|' && n != ';') {
                     glob = true;
                     any = true;
@@ -1394,6 +1488,25 @@ static bool scan_test_pattern(Scanner *scanner, TSLexer *lexer,
 }
 
 static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+    if (scanner->heredoc_overflow) {
+        return false;
+    }
+    if (valid_symbols[GLOB_QUALIFIER_BODY_END] && scanner->qualifier_body_closed &&
+        !in_error_recovery(valid_symbols)) {
+        scanner->qualifier_body_closed = false;
+        lexer->mark_end(lexer);
+        lexer->result_symbol = GLOB_QUALIFIER_BODY_END;
+        return true;
+    }
+    scanner->qualifier_body_closed = false;
+    if (valid_symbols[GLOB_QUALIFIER_BODY_START] && lexer->lookahead == '{' &&
+        !in_error_recovery(valid_symbols)) {
+        advance(lexer);
+        lexer->mark_end(lexer);
+        enter_context(scanner, CTX_GLOB_QUALIFIER);
+        lexer->result_symbol = GLOB_QUALIFIER_BODY_START;
+        return true;
+    }
 #if DEBUG
     fprintf(stderr, "SCANNER: invoked lookahead='%c'\n", lexer->lookahead);
     for (int i = 0; i <= ERROR_RECOVERY; i++) {
@@ -1403,8 +1516,75 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
     }
 #endif
 
+    // Isolate the completed body from the argument grammar's lookahead.
+    // Emit before skipping blanks or changing scanner state so the hidden,
+    // zero-width boundary preserves the body's span and the next token's state.
+    if (valid_symbols[ANONYMOUS_FUNCTION_BODY_END] &&
+        !in_error_recovery(valid_symbols)) {
+        lexer->mark_end(lexer);
+        lexer->result_symbol = ANONYMOUS_FUNCTION_BODY_END;
+        return true;
+    }
+
+    if (valid_symbols[HEREDOC_SEQUENCE_END] && !active_heredoc(scanner) &&
+        !in_error_recovery(valid_symbols)) {
+        lexer->mark_end(lexer);
+        lexer->result_symbol = HEREDOC_SEQUENCE_END;
+        return true;
+    }
+
+    // Expose an e{...} qualifier's code to the grammar. Ordinary qualifiers
+    // retain their existing token and tree. Prefix lookahead stops at this
+    // qualifier's boundary and ignores e{ inside quotes or bracket classes.
+    if ((valid_symbols[GLOB_QUALIFIER_EXEC] ||
+         valid_symbols[GLOB_QUALIFIER_PREFIX]) &&
+        !in_error_recovery(valid_symbols)) {
+        bool prefix = false;
+        for (;;) {
+            int32_t c = lexer->lookahead;
+            if (!c || is_space(c) || c == '(' || c == ')' || c == '|' ||
+                c == ';' || c == '&') {
+                // Parser states can also expect an ordinary delimiter here.
+                // If lookahead has not moved, let its normal handler run.
+                if (!prefix) break;
+                return false;
+            }
+            if (c == 'e') {
+                lexer->mark_end(lexer);
+                advance(lexer);
+                if (lexer->lookahead == '{') {
+                    if (prefix && valid_symbols[GLOB_QUALIFIER_PREFIX]) {
+                        lexer->result_symbol = GLOB_QUALIFIER_PREFIX;
+                        return true;
+                    }
+                    if (!prefix && valid_symbols[GLOB_QUALIFIER_EXEC]) {
+                        lexer->mark_end(lexer);
+                        lexer->result_symbol = GLOB_QUALIFIER_EXEC;
+                        return true;
+                    }
+                    return false;
+                }
+            } else if (c == '\'' || c == '"') {
+                advance(lexer);
+                while (lexer->lookahead != c && !lexer->eof(lexer)) {
+                    if (lexer->lookahead == '\\') advance(lexer);
+                    if (!lexer->eof(lexer)) advance(lexer);
+                }
+                if (lexer->eof(lexer)) return false;
+                advance(lexer);
+            } else if (c == '[') {
+                if (!scan_bracket_class(lexer)) return false;
+            } else {
+                advance(lexer);
+            }
+            prefix = true;
+        }
+    }
+
     // Was the scanner entered on a blank (before any handler skipped it)?
-    bool scan_started_on_blank = iswspace(lexer->lookahead);
+    bool scan_started_on_blank = is_space(lexer->lookahead);
+    bool glob_flags_valid = valid_symbols[ZSH_EXTENDED_GLOB_FLAGS] ||
+        (valid_symbols[IMMEDIATE_ZSH_EXTENDED_GLOB_FLAGS] && !scan_started_on_blank);
     // Set when a handler skipped blanks and fell through without a token.
     bool skipped_blank_before = false;
 
@@ -1440,7 +1620,7 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
     // genuinely empty defaults.
     if (valid_symbols[EMPTY_VALUE] && !in_error_recovery(valid_symbols) &&
         !in_parameter_expansion(scanner) &&
-        (iswspace(lexer->lookahead) || lexer->eof(lexer) ||
+        (is_space(lexer->lookahead) || lexer->eof(lexer) ||
          lexer->lookahead == ';' || lexer->lookahead == '&' ||
          lexer->lookahead == '}')) {
         lexer->mark_end(lexer);
@@ -1457,8 +1637,8 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
                lexer->lookahead == '\n' || lexer->lookahead == '\r') {
             skip(lexer);
         }
-        if (iswalpha(lexer->lookahead) || lexer->lookahead == '_') {
-            while (iswalnum(lexer->lookahead) || lexer->lookahead == '_') {
+        if (is_alpha(lexer->lookahead) || lexer->lookahead == '_') {
+            while (is_alnum(lexer->lookahead) || lexer->lookahead == '_') {
                 advance(lexer);
             }
             lexer->mark_end(lexer);
@@ -1490,8 +1670,8 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
                 }
                 return false;
             }
-            if (iswalpha(lexer->lookahead) || lexer->lookahead == '_') {
-                while (iswalnum(lexer->lookahead) || lexer->lookahead == '_') {
+            if (is_alpha(lexer->lookahead) || lexer->lookahead == '_') {
+                while (is_alnum(lexer->lookahead) || lexer->lookahead == '_') {
                     advance(lexer);
                 }
                 lexer->mark_end(lexer);
@@ -1534,7 +1714,7 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
         // with ')' or '|': ((#s)|*:)${x}. A following '|' makes it '||',
         // which scan_test_pattern hands back to the internal lexer.
         if (c != '$' && c != '"' && c != '\'' && c != '`' && c != ']' &&
-            ((c != ')' && c != '|') || adjacent) && c != '&' && !iswspace(c) &&
+            ((c != ')' && c != '|') || adjacent) && c != '&' && !is_space(c) &&
             c != 0) {
             bool moved = false;
             uint32_t depth = 0;
@@ -1550,7 +1730,7 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
                     }
                     // (#i) (#b) (#a2) (#s) ... extended glob flags
                     bool any_flag = false;
-                    while (iswalnum(lexer->lookahead) ||
+                    while (is_alnum(lexer->lookahead) ||
                            lexer->lookahead == '.' || lexer->lookahead == ',') {
                         advance(lexer);
                         any_flag = true;
@@ -1624,7 +1804,7 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
         get_current_context(scanner) == CTX_ARITHMETIC &&
         !(lexer->lookahead == '$' || lexer->lookahead == '`' ||
           lexer->lookahead == '"' || lexer->lookahead == '\'' ||
-          iswalnum(lexer->lookahead) || lexer->lookahead == '_');
+          is_alnum(lexer->lookahead) || lexer->lookahead == '_');
     if ((valid_symbols[CONCAT] || valid_symbols[CONCAT_REGEX]) &&
         !in_error_recovery(valid_symbols) && !skipped_blank_before &&
         !arith_no_concat) {
@@ -1657,7 +1837,7 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
             return true;
         }
 
-        if (!(lexer->lookahead == 0 || iswspace(lexer->lookahead) ||
+        if (!(lexer->lookahead == 0 || is_space(lexer->lookahead) ||
               lexer->lookahead == '>' || lexer->lookahead == '<' ||
               (lexer->lookahead == ')' &&
                (valid_symbols[CLOSING_PAREN] ||
@@ -1678,7 +1858,8 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
                 ctx == CTX_MODIFIER_SUBST)) ||
               (lexer->lookahead == '}' &&
                (in_parameter_expansion(scanner) ||
-                get_current_context(scanner) == CTX_COMPOUND)) ||
+                get_current_context(scanner) == CTX_COMPOUND ||
+                get_current_context(scanner) == CTX_GLOB_QUALIFIER)) ||
               // Split subscript out
               (lexer->lookahead == ']' && valid_symbols[CLOSING_BRACKET]) ||
               // In a pattern ${x//$'\e'[0-9]#m/} a '[' after a string
@@ -1767,7 +1948,7 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
                     int32_t c;
                     advance(lexer);
                     c = lexer->lookahead;
-                    if (!lexer->eof(lexer) && !iswspace(c) && c != ';' &&
+                    if (!lexer->eof(lexer) && !is_space(c) && c != ';' &&
                         c != '&' && c != '|' && c != '<' && c != '>' &&
                         c != '(' && c != ')' && c != '}' && c != ']' &&
                         c != '\\') {
@@ -1836,7 +2017,7 @@ after_concat:
         } else if (c == '/') {
             end = false;
         } else if (valid_symbols[REGEX_NO_SLASH]) {
-            end = lexer->eof(lexer) || iswspace(c) || c == '}' || c == ')' ||
+            end = lexer->eof(lexer) || is_space(c) || c == '}' || c == ')' ||
                   c == '"' || c == '`' || c == ';' || c == '|' || c == '&' ||
                   c == ']';
         } else {
@@ -1964,7 +2145,7 @@ after_concat:
 #endif
         skip_ws(lexer);
         if (lexer->lookahead == '\n') {
-            while (iswspace(lexer->lookahead)) {
+            while (is_space(lexer->lookahead)) {
                 skip(lexer);
             }
             was_just_newline = scanner->just_newline = true;
@@ -2075,7 +2256,7 @@ after_concat:
                                 }
                             }
                             int32_t c = lexer->lookahead;
-                            bool word_end = lexer->eof(lexer) || iswspace(c) ||
+                            bool word_end = lexer->eof(lexer) || is_space(c) ||
                                             c == '{' || c == '[' || c == '(';
                             if ((is_else || is_elif) && word_end) {
                                 lexer->mark_end(lexer);
@@ -2116,7 +2297,7 @@ after_concat:
                 "valid_symbols[CONCAT]=%d, lookahead='%c'\n",
                 valid_symbols[CONCAT], lexer->lookahead);
 #endif
-        if (iswspace(lexer->lookahead)) {
+        if (is_space(lexer->lookahead)) {
             if (!valid_symbols[CONCAT]) {
 #if DEBUG
                 fprintf(stderr, "SCANNER: BARE_DOLLAR skipping whitespace\n");
@@ -2190,7 +2371,7 @@ after_concat:
                                        valid_symbols[EXTGLOB_PATTERN] &&
                                        was_after_case_opener;
             if (valid_symbols[LITERAL_DOLLAR] && !case_pattern_dollar &&
-                (lexer->eof(lexer) || iswspace(n) || n == ';' || n == '&' ||
+                (lexer->eof(lexer) || is_space(n) || n == ';' || n == '&' ||
                  n == '|' || n == ')' || n == ']' || n == '}' || n == '%' ||
                  n == '/' || n == ',' || n == '.' || n == ':' || n == '<' ||
                  n == '>' || n == '`' || n == '\\')) {
@@ -2209,7 +2390,7 @@ after_concat:
                  lexer->lookahead == '+' ||
                  (lexer->lookahead == '-' && !in_string) ||
                  lexer->lookahead == '}' || lexer->lookahead == '"' ||
-                 iswspace(lexer->lookahead) || lexer->eof(lexer))) {
+                 is_space(lexer->lookahead) || lexer->eof(lexer))) {
                 lexer->mark_end(lexer);
                 lexer->result_symbol = RAW_DOLLAR;
                 return true;
@@ -2428,12 +2609,10 @@ after_concat:
                 enter_context(scanner, CTX_ARITHMETIC);
                 lexer->result_symbol = DOUBLE_OPENING_PAREN;
                 return true;
-            } else if ((valid_symbols[OPENING_PAREN] ||
-                        valid_symbols[ZSH_EXTENDED_GLOB_FLAGS]) &&
+            } else if ((valid_symbols[OPENING_PAREN] || glob_flags_valid) &&
                        !valid_symbols[REGEX_NO_SPACE]) {
                 // Handle ZSH_EXTENDED_GLOB_FLAGS - (#flags) patterns
-                if (lexer->lookahead == '#' &&
-                    valid_symbols[ZSH_EXTENDED_GLOB_FLAGS]) {
+                if (lexer->lookahead == '#' && glob_flags_valid) {
                     advance(lexer);
                     // *(#qN): a glob qualifier, not glob flags. The token is
                     // the '(' already marked; zsh_glob_qualifier takes the
@@ -2451,7 +2630,7 @@ after_concat:
                     bool found_flags = false;
                     while (
                         lexer->lookahead &&
-                        (iswalnum(lexer->lookahead) ||
+                        (is_alnum(lexer->lookahead) ||
                          lexer->lookahead == '.' || lexer->lookahead == 'i' ||
                          lexer->lookahead == 'q' || lexer->lookahead == 'b' ||
                          lexer->lookahead == 'm' || lexer->lookahead == 'n' ||
@@ -2469,7 +2648,9 @@ after_concat:
                     if (found_flags && lexer->lookahead == ')') {
                         advance(lexer);
                         lexer->mark_end(lexer);
-                        lexer->result_symbol = ZSH_EXTENDED_GLOB_FLAGS;
+                        lexer->result_symbol =
+                            !scan_started_on_blank && valid_symbols[IMMEDIATE_ZSH_EXTENDED_GLOB_FLAGS]
+                                ? IMMEDIATE_ZSH_EXTENDED_GLOB_FLAGS : ZSH_EXTENDED_GLOB_FLAGS;
                         return true;
                     }
 
@@ -2644,6 +2825,19 @@ after_concat:
             }
             return false;
         }
+        // Share parenthesis-delimited command states with qualifier code.
+        // A required boundary after this token verifies that the actual
+        // closing delimiter was '}', even though its parser token is ')'.
+        if (lexer->lookahead == '}' && valid_symbols[CLOSING_PAREN] &&
+            !valid_symbols[CLOSING_BRACE] &&
+            get_current_context(scanner) == CTX_GLOB_QUALIFIER) {
+            advance(lexer);
+            lexer->mark_end(lexer);
+            exit_context(scanner, CTX_GLOB_QUALIFIER);
+            scanner->qualifier_body_closed = true;
+            lexer->result_symbol = CLOSING_PAREN;
+            return true;
+        }
         if (lexer->lookahead == ')') {
             advance(lexer);
 
@@ -2677,6 +2871,16 @@ after_concat:
 
     // Handle PATTERN_START - emitted after pattern operators in parameter
     // expansions
+    if (valid_symbols[EMPTY_SUBSTITUTION_PATTERN] &&
+        !in_error_recovery(valid_symbols) &&
+        get_current_context(scanner) == CTX_PARAMETER &&
+        (lexer->lookahead == '/' || lexer->lookahead == '}')) {
+        exit_context(scanner, CTX_PARAMETER);
+        enter_context(scanner, CTX_PARAMETER_PATTERN_SUBSTITUTE);
+        lexer->mark_end(lexer);
+        lexer->result_symbol = EMPTY_SUBSTITUTION_PATTERN;
+        return true;
+    }
     if (valid_symbols[PATTERN_START] && !in_error_recovery(valid_symbols)) {
         // Chained substitutions ${x:s/a/b/:s/c/d/}: the first one left us in
         // the substitute context already; emit again and stay there.
@@ -2711,7 +2915,7 @@ after_concat:
         // $f:s/a/b/ outside ${...}: its own context, popped by the
         // SUBST_END that always ends the modifier.
         if (!in_parameter_expansion(scanner) && lexer->lookahead != '/' &&
-            !iswspace(lexer->lookahead) && !lexer->eof(lexer)) {
+            !is_space(lexer->lookahead) && !lexer->eof(lexer)) {
             // One context per modifier chain ($w:gs/a/b/:gs/c/d/): the
             // chain's single SUBST_END pops it.
             if (get_current_context(scanner) != CTX_MODIFIER_SUBST) {
@@ -2809,7 +3013,7 @@ after_concat:
     }
 
     if (valid_symbols[EMPTY_VALUE]) {
-        if (iswspace(lexer->lookahead) || lexer->eof(lexer) ||
+        if (is_space(lexer->lookahead) || lexer->eof(lexer) ||
             lexer->lookahead == ';' || lexer->lookahead == '&' ||
             lexer->lookahead == '}') {
             lexer->mark_end(lexer);
@@ -2820,26 +3024,24 @@ after_concat:
 
     if ((valid_symbols[HEREDOC_BODY_BEGINNING] ||
          valid_symbols[SIMPLE_HEREDOC_BODY]) &&
-        scanner->heredocs.size > 0 &&
-        !array_back(&scanner->heredocs)->started &&
+        active_heredoc(scanner) &&
+        !active_heredoc(scanner)->started &&
         !in_error_recovery(valid_symbols)) {
         return scan_heredoc_content(scanner, lexer, HEREDOC_BODY_BEGINNING,
                                     SIMPLE_HEREDOC_BODY);
     }
 
-    if (valid_symbols[HEREDOC_END] && scanner->heredocs.size > 0) {
-        Heredoc *heredoc = array_back(&scanner->heredocs);
+    if (valid_symbols[HEREDOC_END] && active_heredoc(scanner)) {
+        Heredoc *heredoc = active_heredoc(scanner);
         if (scan_heredoc_end_identifier(heredoc, lexer)) {
-            array_delete(&heredoc->current_leading_word);
-            array_delete(&heredoc->delimiter);
-            array_pop(&scanner->heredocs);
+            finish_heredoc(scanner, heredoc);
             lexer->result_symbol = HEREDOC_END;
             return true;
         }
     }
 
-    if (valid_symbols[HEREDOC_CONTENT] && scanner->heredocs.size > 0 &&
-        array_back(&scanner->heredocs)->started &&
+    if (valid_symbols[HEREDOC_CONTENT] && active_heredoc(scanner) &&
+        active_heredoc(scanner)->started &&
         !in_error_recovery(valid_symbols)) {
         return scan_heredoc_content(scanner, lexer, HEREDOC_CONTENT,
                                     HEREDOC_END);
@@ -2883,7 +3085,7 @@ after_concat:
                 return false;
             }
 
-            while (iswspace(lexer->lookahead)) {
+            while (is_space(lexer->lookahead)) {
                 skip(lexer);
             }
         }
@@ -2891,7 +3093,7 @@ after_concat:
         if (lexer->lookahead == '\n' && !valid_symbols[NEWLINE]) {
             skip(lexer);
 
-            while (iswspace(lexer->lookahead)) {
+            while (is_space(lexer->lookahead)) {
                 skip(lexer);
             }
         }
@@ -2900,12 +3102,12 @@ after_concat:
             advance(lexer);
 
             bool advanced_once = false;
-            while (iswalpha(lexer->lookahead)) {
+            while (is_alpha(lexer->lookahead)) {
                 advanced_once = true;
                 advance(lexer);
             }
 
-            if (iswspace(lexer->lookahead) && advanced_once) {
+            if (is_space(lexer->lookahead) && advanced_once) {
                 lexer->mark_end(lexer);
                 advance(lexer);
                 context_type_t ctx = get_current_context(scanner);
@@ -2923,7 +3125,7 @@ after_concat:
                 lexer->result_symbol = TEST_OPERATOR;
                 return true;
             }
-            if (iswspace(lexer->lookahead) && valid_symbols[EXTGLOB_PATTERN]) {
+            if (is_space(lexer->lookahead) && valid_symbols[EXTGLOB_PATTERN]) {
                 lexer->result_symbol = EXTGLOB_PATTERN;
                 return true;
             }
@@ -2945,11 +3147,11 @@ after_concat:
 
         context_type_t cur_ctx = get_current_context(scanner);
         skip_ws(lexer);
-        if (iswalpha(lexer->lookahead) || lexer->lookahead == '_' ||
+        if (is_alpha(lexer->lookahead) || lexer->lookahead == '_' ||
             (lexer->lookahead == ':' &&
              (cur_ctx == CTX_ARITHMETIC || cur_ctx == CTX_SUBSCRIPT))) {
             int consumed = 0;
-            while (iswalnum(lexer->lookahead) || lexer->lookahead == '_' ||
+            while (is_alnum(lexer->lookahead) || lexer->lookahead == '_' ||
                    (lexer->lookahead == ':' &&
                     (cur_ctx == CTX_ARITHMETIC || cur_ctx == CTX_SUBSCRIPT))) {
                 advance(lexer);
@@ -3012,7 +3214,7 @@ after_concat:
             // handlers below for this position.)
             // Same for $#* and $#@ (the number of positional parameters).
             if (was_hash && was_just_bare_dollar &&
-                (iswalpha(lexer->lookahead) || lexer->lookahead == '_' ||
+                (is_alpha(lexer->lookahead) || lexer->lookahead == '_' ||
                  lexer->lookahead == '*' || lexer->lookahead == '@')) {
                 return false;
             }
@@ -3121,7 +3323,7 @@ after_concat:
                 lexer->lookahead == '/') {
                 return false;
             }
-            if (valid_symbols[EXTGLOB_PATTERN] && iswspace(lexer->lookahead)) {
+            if (valid_symbols[EXTGLOB_PATTERN] && is_space(lexer->lookahead)) {
                 lexer->mark_end(lexer);
                 lexer->result_symbol = EXTGLOB_PATTERN;
                 return true;
@@ -3138,6 +3340,7 @@ after_concat:
                     advance(lexer);
                     Heredoc heredoc = heredoc_new();
                     heredoc.allows_indent = true;
+                    heredoc.context_depth = scanner->context_stack.size;
                     array_push(&scanner->heredocs, heredoc);
 #if DEBUG
                     fprintf(stderr,
@@ -3157,6 +3360,7 @@ after_concat:
                     return false;
                 } else {
                     Heredoc heredoc = heredoc_new();
+                    heredoc.context_depth = scanner->context_stack.size;
                     array_push(&scanner->heredocs, heredoc);
 #if DEBUG
                     fprintf(
@@ -3174,7 +3378,7 @@ after_concat:
         bool is_number = true;
         if (iswdigit(lexer->lookahead)) {
             advance(lexer);
-        } else if (iswalpha(lexer->lookahead) || lexer->lookahead == '_' ||
+        } else if (is_alpha(lexer->lookahead) || lexer->lookahead == '_' ||
                    (lexer->lookahead == ':' &&
                     (ctx == CTX_ARITHMETIC || ctx == CTX_SUBSCRIPT))) {
             is_number = false;
@@ -3198,7 +3402,7 @@ after_concat:
         for (;;) {
             if (iswdigit(lexer->lookahead)) {
                 advance(lexer);
-            } else if (iswalpha(lexer->lookahead) || lexer->lookahead == '_' ||
+            } else if (is_alpha(lexer->lookahead) || lexer->lookahead == '_' ||
                        (lexer->lookahead == ':' &&
                         (ctx == CTX_ARITHMETIC || ctx == CTX_SUBSCRIPT))) {
                 is_number = false;
@@ -3278,7 +3482,7 @@ after_concat:
                 if (in_parameter_expansion(scanner)) {
                     note_variable_name(scanner, lexer);
                 }
-                return iswalpha(lexer->lookahead);
+                return is_alpha(lexer->lookahead);
             }
         }
 
@@ -3298,7 +3502,7 @@ regex:
          valid_symbols[REGEX_NO_SPACE]) &&
         !in_error_recovery(valid_symbols)) {
         if (valid_symbols[REGEX] || valid_symbols[REGEX_NO_SPACE]) {
-            while (iswspace(lexer->lookahead)) {
+            while (is_space(lexer->lookahead)) {
                 skip(lexer);
             }
         }
@@ -3348,7 +3552,7 @@ regex:
             State state = {false, false, false, false, false, 0, 0, 0};
             while (!state.done) {
                 if (in_word_subst && !state.in_single_quote &&
-                    (lexer->eof(lexer) || iswspace(lexer->lookahead) ||
+                    (lexer->eof(lexer) || is_space(lexer->lookahead) ||
                      lexer->lookahead == '"' || lexer->lookahead == '`' ||
                      lexer->lookahead == ';' || lexer->lookahead == '|' ||
                      lexer->lookahead == '&' ||
@@ -3439,7 +3643,7 @@ regex:
                 if (!state.done) {
                     if (valid_symbols[REGEX]) {
                         bool was_space = !state.in_single_quote &&
-                                         iswspace(lexer->lookahead);
+                                         is_space(lexer->lookahead);
                         advance(lexer);
                         state.advanced_once = true;
                         if (!was_space || state.paren_depth > 0) {
@@ -3460,7 +3664,7 @@ regex:
                             }
                         } else {
                             bool was_space = !state.in_single_quote &&
-                                             iswspace(lexer->lookahead);
+                                             is_space(lexer->lookahead);
                             advance(lexer);
                             state.advanced_once = true;
                             if (!was_space) {
@@ -3484,20 +3688,20 @@ regex:
                             }
                             // end $ always means regex, e.g.
                             // 99999999$
-                            if (iswspace(lexer->lookahead)) {
+                            if (is_space(lexer->lookahead)) {
                                 lexer->result_symbol = REGEX_NO_SPACE;
                                 lexer->mark_end(lexer);
                                 return true;
                             }
                         } else {
                             bool was_space = !state.in_single_quote &&
-                                             iswspace(lexer->lookahead);
+                                             is_space(lexer->lookahead);
                             if (was_space && state.paren_depth == 0) {
                                 lexer->mark_end(lexer);
                                 lexer->result_symbol = REGEX_NO_SPACE;
                                 return state.found_non_alnumdollarunderdash;
                             }
-                            if (!iswalnum(lexer->lookahead) &&
+                            if (!is_alnum(lexer->lookahead) &&
                                 lexer->lookahead != '$' &&
                                 lexer->lookahead != '-' &&
                                 lexer->lookahead != '_') {
@@ -3553,7 +3757,7 @@ extglob_pattern:
             scanner) // Don't generate EXTGLOB_PATTERN inside ${...}
     ) {
         // first skip ws, then check for ? * + @ !
-        while (iswspace(lexer->lookahead)) {
+        while (is_space(lexer->lookahead)) {
             skip(lexer);
         }
 
@@ -3562,10 +3766,10 @@ extglob_pattern:
             lexer->lookahead == '!' || lexer->lookahead == '-' ||
             lexer->lookahead == ')' || lexer->lookahead == '\\' ||
             lexer->lookahead == '.' || lexer->lookahead == '[' ||
-            (iswalpha(lexer->lookahead))) {
+            (is_alpha(lexer->lookahead))) {
             if (lexer->lookahead == '\\') {
                 advance(lexer);
-                if ((iswspace(lexer->lookahead) || lexer->lookahead == '"') &&
+                if ((is_space(lexer->lookahead) || lexer->lookahead == '"') &&
                     lexer->lookahead != '\r' && lexer->lookahead != '\n') {
                     advance(lexer);
                 } else {
@@ -3578,13 +3782,13 @@ extglob_pattern:
                 lexer->mark_end(lexer);
                 advance(lexer);
 
-                if (iswspace(lexer->lookahead)) {
+                if (is_space(lexer->lookahead)) {
                     return false;
                 }
             }
 
             lexer->mark_end(lexer);
-            bool was_non_alpha = !iswalpha(lexer->lookahead);
+            bool was_non_alpha = !is_alpha(lexer->lookahead);
             if (lexer->lookahead != '[') {
                 // no esac
                 if (lexer->lookahead == 'e') {
@@ -3596,7 +3800,7 @@ extglob_pattern:
                             advance(lexer);
                             if (lexer->lookahead == 'c') {
                                 advance(lexer);
-                                if (iswspace(lexer->lookahead)) {
+                                if (is_space(lexer->lookahead)) {
                                     return false;
                                 }
                             }
@@ -3611,7 +3815,7 @@ extglob_pattern:
             if (lexer->lookahead == '-') {
                 lexer->mark_end(lexer);
                 advance(lexer);
-                while (iswalnum(lexer->lookahead)) {
+                while (is_alnum(lexer->lookahead)) {
                     advance(lexer);
                 }
 
@@ -3627,7 +3831,7 @@ extglob_pattern:
                 scanner->last_glob_paren_depth == 0) {
                 lexer->mark_end(lexer);
                 advance(lexer);
-                if (iswspace(lexer->lookahead)) {
+                if (is_space(lexer->lookahead)) {
                     lexer->result_symbol = EXTGLOB_PATTERN;
                     bool result = scanner->saw_pipe_in_case || was_non_alpha;
                     scanner->saw_pipe_in_case = false;
@@ -3635,7 +3839,7 @@ extglob_pattern:
                 }
             }
 
-            if (iswspace(lexer->lookahead)) {
+            if (is_space(lexer->lookahead)) {
                 lexer->mark_end(lexer);
                 lexer->result_symbol = EXTGLOB_PATTERN;
                 scanner->last_glob_paren_depth = 0;
@@ -3659,7 +3863,7 @@ extglob_pattern:
                 return true;
             }
 
-            if (!iswalnum(lexer->lookahead) && lexer->lookahead != '(' &&
+            if (!is_alnum(lexer->lookahead) && lexer->lookahead != '(' &&
                 lexer->lookahead != '"' && lexer->lookahead != '[' &&
                 lexer->lookahead != '?' && lexer->lookahead != '/' &&
                 lexer->lookahead != '\\' && lexer->lookahead != '_' &&
@@ -3677,7 +3881,7 @@ extglob_pattern:
 
             State state = {false, was_non_alpha, scanner->last_glob_paren_depth,
                            0, 0};
-            uint32_t start_col = lexer->get_column(lexer);
+            bool at_start = true;
             while (!state.done) {
                 // A quote outside any group or bracket class ends the piece
                 // (quoted text is its own node: (?*' '*)). Inside a group
@@ -3686,12 +3890,13 @@ extglob_pattern:
                 if ((lexer->lookahead == '\'' || lexer->lookahead == '"') &&
                     state.bracket_depth == 0 && state.paren_depth == 0) {
                     lexer->mark_end(lexer);
-                    if (lexer->get_column(lexer) == start_col) {
+                    if (at_start) {
                         return false;
                     }
                     lexer->result_symbol = EXTGLOB_PATTERN;
                     return true;
                 }
+                at_start = false;
                 switch (lexer->lookahead) {
                 case '\0':
                     return false;
@@ -3741,10 +3946,10 @@ extglob_pattern:
                 }
 
                 if (!state.done) {
-                    bool was_space = iswspace(lexer->lookahead);
+                    bool was_space = is_space(lexer->lookahead);
                     if (lexer->lookahead == '$') {
                         lexer->mark_end(lexer);
-                        if (!iswalpha(lexer->lookahead) &&
+                        if (!is_alpha(lexer->lookahead) &&
                             lexer->lookahead != '.' &&
                             lexer->lookahead != '\\') {
                             state.saw_non_alphadot = true;
@@ -3770,18 +3975,18 @@ extglob_pattern:
                         return state.saw_non_alphadot;
                     }
                     if (lexer->lookahead == '\\') {
-                        if (!iswalpha(lexer->lookahead) &&
+                        if (!is_alpha(lexer->lookahead) &&
                             lexer->lookahead != '.' &&
                             lexer->lookahead != '\\') {
                             state.saw_non_alphadot = true;
                         }
                         advance(lexer);
-                        if (iswspace(lexer->lookahead) ||
+                        if (is_space(lexer->lookahead) ||
                             lexer->lookahead == '"') {
                             advance(lexer);
                         }
                     } else {
-                        if (!iswalpha(lexer->lookahead) &&
+                        if (!is_alpha(lexer->lookahead) &&
                             lexer->lookahead != '.' &&
                             lexer->lookahead != '\\') {
                             state.saw_non_alphadot = true;
@@ -3835,7 +4040,7 @@ expansion_word:
                 lexer->mark_end(lexer);
                 advance(lexer);
                 if (lexer->lookahead == '{' || lexer->lookahead == '(' ||
-                    lexer->lookahead == '\'' || iswalnum(lexer->lookahead)) {
+                    lexer->lookahead == '\'' || is_alnum(lexer->lookahead)) {
                     lexer->result_symbol = EXPANSION_WORD;
                     return true;
                 }
@@ -3871,7 +4076,7 @@ expansion_word:
                         if (lexer->lookahead == '{' ||
                             lexer->lookahead == '(' ||
                             lexer->lookahead == '\'' ||
-                            iswalnum(lexer->lookahead)) {
+                            is_alnum(lexer->lookahead)) {
                             lexer->result_symbol = EXPANSION_WORD;
                             return true;
                         }
@@ -3905,9 +4110,9 @@ expansion_word:
                             }
                         }
                         advanced_once =
-                            advanced_once || !iswspace(lexer->lookahead);
+                            advanced_once || !is_space(lexer->lookahead);
                         advance_once_space =
-                            advance_once_space || iswspace(lexer->lookahead);
+                            advance_once_space || is_space(lexer->lookahead);
                         advance(lexer);
                     }
                 }
@@ -3968,9 +4173,9 @@ expansion_word:
                 }
             }
 
-            advanced_once = advanced_once || !iswspace(lexer->lookahead);
+            advanced_once = advanced_once || !is_space(lexer->lookahead);
             advance_once_space =
-                advance_once_space || iswspace(lexer->lookahead);
+                advance_once_space || is_space(lexer->lookahead);
             advance(lexer);
         }
     } else {

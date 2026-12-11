@@ -1,0 +1,86 @@
+================================================================================
+Ordinary middle commands preserve the outer pending heredoc sequence
+================================================================================
+
+cat <<A | cat | cat <<B
+one
+A
+two
+B
+print AFTER
+
+--------------------------------------------------------------------------------
+
+(program
+  (redirected_statement
+    body: (command name: (command_name (word)))
+    redirect: (heredoc_redirect
+      (heredoc_start)
+      (pipeline
+        (command name: (command_name (word)))
+        (pipeline
+          (redirected_statement
+            body: (command name: (command_name (word)))
+            redirect: (heredoc_declaration (heredoc_start)))))
+      (heredoc_body)
+      (heredoc_end)
+      (heredoc_body)
+      (heredoc_end)))
+  (command name: (command_name (word)) argument: (word)))
+
+================================================================================
+File redirects can precede a later pending heredoc declaration
+================================================================================
+
+cat <<A | cat >out <<B
+one
+A
+two
+B
+print AFTER
+
+--------------------------------------------------------------------------------
+
+(program
+  (redirected_statement
+    body: (command name: (command_name (word)))
+    redirect: (heredoc_redirect
+      (heredoc_start)
+      (pipeline
+        (redirected_statement
+          body: (command name: (command_name (word)))
+          redirect: (file_redirect destination: (word))
+          redirect: (heredoc_declaration (heredoc_start))))
+      (heredoc_body)
+      (heredoc_end)
+      (heredoc_body)
+      (heredoc_end)))
+  (command name: (command_name (word)) argument: (word)))
+
+================================================================================
+Compound pipeline commands retain their later pending heredoc declaration
+================================================================================
+
+cat <<A | { cat; } <<B
+one
+A
+two
+B
+print AFTER
+
+--------------------------------------------------------------------------------
+
+(program
+  (redirected_statement
+    body: (command name: (command_name (word)))
+    redirect: (heredoc_redirect
+      (heredoc_start)
+      (pipeline
+        (redirected_statement
+          body: (compound_statement (command name: (command_name (word))))
+          redirect: (heredoc_declaration (heredoc_start))))
+      (heredoc_body)
+      (heredoc_end)
+      (heredoc_body)
+      (heredoc_end)))
+  (command name: (command_name (word)) argument: (word)))

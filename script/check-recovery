@@ -1,0 +1,96 @@
+#!/usr/bin/env node
+// Count parser work instead of timing it. Runtime changes affect only a scratch copy.
+const assert = require('node:assert/strict');
+const {cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} = require('node:fs');
+const {tmpdir} = require('node:os');
+const {join, resolve} = require('node:path');
+const {spawnSync} = require('node:child_process');
+const {parserMetrics} = require('./parser-metrics');
+
+const root = resolve(__dirname, '..');
+// An optional grammar directory lets this same harness verify a frozen baseline.
+const grammar = resolve(process.argv[2] || root);
+const runtime = process.env.TREE_SITTER_SRC || join(root, '.cache/tree-sitter-v0.26.8');
+assert.ok(existsSync(join(runtime, 'lib/src/lib.c')),
+  'Run script/context-audit first, or set TREE_SITTER_SRC to its runtime sources');
+
+// Generated state and action indices use 16 bits.
+const {STATE_COUNT: stateCount, actionEntries, actionHeadroom: headroom, maxActionIndex} =
+    parserMetrics(join(grammar, 'src/parser.c'));
+assert.ok(stateCount > 0 && stateCount <= 65535, `Invalid state count: ${stateCount}`);
+assert.ok(maxActionIndex <= 65535, `Invalid action index: ${maxActionIndex}`);
+assert.ok(actionEntries <= 65536, `Invalid action table size: ${actionEntries}`);
+console.log(`tables: states=${stateCount} actions=${actionEntries} free=${headroom}`);
+
+const work = mkdtempSync(join(tmpdir(), 'ledger-tree-sitter-zsh-followups-recovery-'));
+function instrument(file, marker, replacement) {
+  const path = join(work, 'lib/src', file);
+  const source = readFileSync(path, 'utf8');
+  assert.equal(source.split(marker).length, 2, `Review changed runtime instrumentation: ${file}`);
+  writeFileSync(path, source.replace(marker, replacement));
+}
+function run(command, args) {
+  const result = spawnSync(command, args, {stdio: 'inherit'});
+  if (result.error) {
+    throw result.error;
+  }
+  assert.equal(result.status, 0, `${command} failed (${result.signal || result.status})`);
+}
+try {
+  // The optional frozen grammar remains useful for reproducing historical
+  // recovery failures; the current scanner also has a character-cost contract.
+  if (grammar === root) {
+    const characters = join(work, 'check-characters');
+    run(process.env.CC || 'cc', [
+      '-O2', '-std=c11', `-I${join(root, 'src')}`, join(root, 'script/scanner-character-check.c'), '-o', characters,
+    ]);
+    run(characters, []);
+  }
+  cpSync(join(runtime, 'lib'), join(work, 'lib'), {recursive: true});
+  const pop = '  StackSliceArray pop = ts_stack_pop_all(self->stack, version);';
+  instrument('parser.c', pop, `${pop}
+  extern void zsh_check_recovery_slices(uint32_t, uint64_t);
+  uint64_t subtree_count = 0;
+  for (uint32_t i = 0; i < pop.size; i++) {
+    subtree_count += array_get(&pop, i)->subtrees.size;
+  }
+  zsh_check_recovery_slices(pop.size, subtree_count);`);
+  const stack = '      StackAction action = callback(payload, iterator);';
+  instrument('stack.c', stack, `
+      extern void zsh_check_recovery_work(unsigned, uint64_t);
+      zsh_check_recovery_work(0, 1);
+${stack}`);
+  const children = '  const Subtree *children = ts_subtree_children(self);';
+  instrument('subtree.c', children, `
+  extern void zsh_check_recovery_work(unsigned, uint64_t);
+  zsh_check_recovery_work(1, self.ptr->child_count);
+${children}`);
+  const advance = 'static void ts_lexer__do_advance(Lexer *self, bool skip) {';
+  instrument('lexer.c', advance, `${advance}
+  extern void zsh_check_recovery_work(unsigned, uint64_t);
+  zsh_check_recovery_work(4, 1);`);
+  const executable = join(work, 'check-recovery');
+  const grammarSource = join(work, 'grammar.c');
+  writeFileSync(grammarSource, `#include ${JSON.stringify(join(grammar, 'src/parser.c'))}
+uint32_t zsh_check_action_entries(void) {
+  return sizeof(ts_parse_actions) / sizeof(ts_parse_actions[0]);
+}
+`);
+  run(process.env.CC || 'cc', [
+    '-O0',
+    '-std=c11',
+    '-D_DEFAULT_SOURCE',
+    `-I${join(work, 'lib/include')}`,
+    `-I${join(work, 'lib/src')}`,
+    `-I${join(grammar, 'src')}`,
+    join(root, 'script/recovery-check.c'),
+    grammarSource,
+    join(grammar, 'src/scanner.c'),
+    join(work, 'lib/src/lib.c'),
+    '-o',
+    executable,
+  ]);
+  run(executable, [String(actionEntries)]);
+} finally {
+  rmSync(work, {recursive: true, force: true});
+}

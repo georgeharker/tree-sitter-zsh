@@ -1,0 +1,124 @@
+================================================================================
+Two pending heredocs keep declarations and bodies in source order
+================================================================================
+
+cat <<A <<B
+one
+A
+two
+B
+print AFTER
+
+--------------------------------------------------------------------------------
+
+(program
+  (redirected_statement
+    body: (command name: (command_name (word)))
+    redirect: (heredoc_redirect
+      (heredoc_start)
+      redirect: (heredoc_declaration (heredoc_start))
+      (heredoc_body)
+      (heredoc_end)
+      (heredoc_body)
+      (heredoc_end)))
+  (command name: (command_name (word)) argument: (word)))
+
+================================================================================
+Three pending heredocs drain in declaration order
+================================================================================
+
+cat <<A <<B <<C
+one
+A
+two
+B
+three
+C
+
+--------------------------------------------------------------------------------
+
+(program
+  (redirected_statement
+    body: (command name: (command_name (word)))
+    redirect: (heredoc_redirect
+      (heredoc_start)
+      redirect: (heredoc_declaration (heredoc_start))
+      redirect: (heredoc_declaration (heredoc_start))
+      (heredoc_body)
+      (heredoc_end)
+      (heredoc_body)
+      (heredoc_end)
+      (heredoc_body)
+      (heredoc_end))))
+
+================================================================================
+Two pending empty heredocs still require both terminators
+================================================================================
+
+cat <<A <<B
+A
+B
+
+--------------------------------------------------------------------------------
+
+(program
+  (redirected_statement
+    body: (command name: (command_name (word)))
+    redirect: (heredoc_redirect
+      (heredoc_start)
+      redirect: (heredoc_declaration (heredoc_start))
+      (heredoc_body)
+      (heredoc_end)
+      (heredoc_body)
+      (heredoc_end))))
+
+================================================================================
+Pending heredocs across pipeline commands drain after both declarations
+================================================================================
+
+cat <<A | cat <<B
+one
+A
+two
+B
+
+--------------------------------------------------------------------------------
+
+(program
+  (redirected_statement
+    body: (command name: (command_name (word)))
+    redirect: (heredoc_redirect
+      (heredoc_start)
+      (pipeline
+        (redirected_statement
+          body: (command name: (command_name (word)))
+          redirect: (heredoc_declaration (heredoc_start))))
+      (heredoc_body)
+      (heredoc_end)
+      (heredoc_body)
+      (heredoc_end))))
+
+================================================================================
+Pending heredocs across logical commands drain after both declarations
+================================================================================
+
+cat <<A && cat <<B
+one
+A
+two
+B
+
+--------------------------------------------------------------------------------
+
+(program
+  (redirected_statement
+    body: (command name: (command_name (word)))
+    redirect: (heredoc_redirect
+      (heredoc_start)
+      right: (redirected_statement
+        body: (command name: (command_name (word)))
+        redirect: (heredoc_declaration (heredoc_start)))
+      (heredoc_body)
+      (heredoc_end)
+      (heredoc_body)
+      (heredoc_end))))
