@@ -1,0 +1,75 @@
+==================
+Logical lists bind outside multi-command pipelines
+==================
+
+a | b | c && d
+
+---
+
+(program
+  (list
+    (pipeline
+      (command name: (command_name (word)))
+      (command name: (command_name (word)))
+      (command name: (command_name (word))))
+    (command name: (command_name (word)))))
+
+==================
+Empty parameter substitution patterns
+==================
+
+print -r -- ${x///} ${x//} ${x/}
+
+---
+
+(program
+  (command
+    name: (command_name (word))
+    argument: (word)
+    argument: (word)
+    argument: (expansion (expansion_pattern name: (simple_variable_name)))
+    argument: (expansion (expansion_pattern name: (simple_variable_name)))
+    argument: (expansion (expansion_pattern name: (simple_variable_name)))))
+
+==================
+Literal patterns with inline flags keep argument boundaries
+==================
+
+print -r -- (#i)foo (#b)a(#B)b
+
+---
+
+(program
+  (command
+    name: (command_name (word))
+    argument: (word)
+    argument: (word)
+    argument: (glob_pattern
+      flags: (zsh_extended_glob_flags)
+      pattern: (word))
+    argument: (glob_pattern
+      flags: (zsh_extended_glob_flags)
+      pattern: (word)
+      flags: (zsh_extended_glob_flags)
+      pattern: (word))))
+
+==================
+Brace-delimited qualifier exposes code and preserves following command
+==================
+
+print -r -- *(e{reply=($REPLY)}); print after
+
+---
+
+(program
+  (command
+    name: (command_name (word))
+    argument: (word)
+    argument: (word)
+    argument: (glob_pattern
+      qualifier: (zsh_glob_qualifier
+        body: (compound_statement
+          (variable_assignment
+            name: (variable_name)
+            value: (array (variable_ref (simple_variable_name))))))))
+  (command name: (command_name (word)) argument: (word)))

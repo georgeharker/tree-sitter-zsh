@@ -29,26 +29,29 @@ const SPECIAL_CHARACTERS = [
 const GLOB_QUALIFIER_BODY =
   /([^()\s|;&'"\[\]:]|'[^']*'|"[^"]*"|\[[^\]\n]*\])([^()\s|;&'"\[\]]|'[^']*'|"[^"]*"|\[[^\]\n]*\])*/;
 
+// Existing static precedence levels are even. Level 1 lets shared literal
+// forms outrank ordinary words while staying below arithmetic precedence.
+// Dynamic precedence keeps its original values.
 const PREC = {
   UPDATE: 0,
-  ASSIGN: 1,
-  TERNARY: 2,
-  LOGICAL_OR: 3,
-  LOGICAL_AND: 4,
-  BITWISE_OR: 5,
-  BITWISE_XOR: 6,
-  BITWISE_AND: 7,
-  EQUALITY: 8,
-  COMPARE: 9,
-  TEST: 10,
-  UNARY: 11,
-  SHIFT: 12,
-  ADD: 13,
-  MULTIPLY: 14,
-  EXPONENT: 15,
-  NEGATE: 16,
-  PREFIX: 17,
-  POSTFIX: 18,
+  ASSIGN: 2,
+  TERNARY: 4,
+  LOGICAL_OR: 6,
+  LOGICAL_AND: 8,
+  BITWISE_OR: 10,
+  BITWISE_XOR: 12,
+  BITWISE_AND: 14,
+  EQUALITY: 16,
+  COMPARE: 18,
+  TEST: 20,
+  UNARY: 22,
+  SHIFT: 24,
+  ADD: 26,
+  MULTIPLY: 28,
+  EXPONENT: 30,
+  NEGATE: 32,
+  PREFIX: 34,
+  POSTFIX: 36,
 };
 
 // Define operator precedence tables
@@ -148,7 +151,6 @@ module.exports = grammar({
     [$._expression, $.command_name],
     [$.command, $.variable_assignments],
     [$.redirected_statement, $.command],
-    [$.pipeline],
     [$.repeat_statement, $.command],
     [$._expression, $._regex_match_literal], // Resolve regex expression conflict
     [$._regex_match_literal, $._expansion_or_variable], // Additional regex conflicts
@@ -158,19 +160,18 @@ module.exports = grammar({
 
   inline: $ => [
     $._statement,
-    $._simple_statement,
     $._statement_or_comment,
-    $._terminator,
     $._literal,
     $._terminated_statement,
     $._maybe_terminated_statement,
     $._primary_expression,
     $._simple_variable_name,
     $._special_variable_name,
-    $._c_word,
     $._statement_not_subshell,
-    $._redirect,
-    $._word_or_word_with_colon
+    $._word_or_word_with_colon,
+    $._expansion_body,
+    $._variable_ref,
+    $._expansion_variable_ref,
   ],
 
   externals: $ => [
@@ -240,6 +241,14 @@ module.exports = grammar({
     $._modifier_other,                 // MODIFIER_OTHER: :fs#a#b# :F:2:s/a/b/ :s#a#b#: read whole by the scanner
     $._brace_else,                     // BRACE_ELSE: `} else` of a short if, one token
     $._brace_elif,                     // BRACE_ELIF: `} elif` of a short if, one token
+    $._anonymous_function_body_end,
+    $._glob_qualifier_exec,
+    $._glob_qualifier_prefix,
+    $._immediate_zsh_extended_glob_flags,
+    $._empty_substitution_pattern,
+    $._heredoc_sequence_end,
+    $._glob_qualifier_body_end,
+    $._glob_qualifier_body_start,
     $.__error_recovery,
   ],
 
@@ -262,7 +271,7 @@ module.exports = grammar({
     // A file of only blank lines / terminators is a valid (empty) program.
     program: $ => optional(choice($._statements, repeat1($._terminator))),
 
-    _statements: $ => prec(1, seq(
+    _statements: $ => prec(2, seq(
       repeat($._terminator), // Allow leading terminators/newlines
       repeat(seq(
         $._statement_or_comment,
@@ -281,11 +290,28 @@ module.exports = grammar({
     // delimited arguments for e P u g f (any delimiter, paired ( [ { <,
     // or quotes), numeric u/g/f, +cmd, [n] / [n,m] subscripts, ','
     // alternatives, and trailing :modifiers (:t :r :s/x/y/ ...).
-    zsh_glob_qualifier: _ => seq(
+    zsh_glob_qualifier: $ => seq(
       '(',
       optional(token.immediate('#q')),
-      token.immediate(GLOB_QUALIFIER_BODY),
+      choice(
+        token.immediate(GLOB_QUALIFIER_BODY),
+        seq(
+          optional($._glob_qualifier_prefix),
+          alias($._glob_qualifier_exec, 'e'),
+          field('body', alias($._glob_qualifier_body, $.compound_statement)),
+          optional(token.immediate(GLOB_QUALIFIER_BODY)),
+        ),
+      ),
       ')',
+    ),
+
+    // The matching brace delimits qualifier code. An outer always/else clause
+    // belongs to shell compound syntax and cannot continue past this brace.
+    _glob_qualifier_body: $ => seq(
+      alias($._glob_qualifier_body_start, '{'),
+      optional($._statements),
+      alias(')', '}'),
+      $._glob_qualifier_body_end,
     ),
 
     // Zsh glob modifiers: (:t) (:h) (:r) (:e) etc.  
@@ -381,7 +407,7 @@ module.exports = grammar({
       $.case_statement,
     ),
 
-    _statement_not_pipeline: $ => prec(1, choice(
+    _statement_not_pipeline: $ => prec(2, choice(
       $.redirected_statement,
       $.variable_assignment,
       $.variable_assignments,
@@ -399,13 +425,12 @@ module.exports = grammar({
       $.select_statement,
       $.if_statement,
       $.case_statement,
-      $.list,
       $.compound_statement,
       $.function_definition,
       $.subshell,
     )),
 
-    redirected_statement: $ => prec.dynamic(-1, prec.right(-1, choice(
+    redirected_statement: $ => prec.dynamic(-1, prec.right(-2, choice(
       seq(
         field('body', $._statement),
         field('redirect', choice(
@@ -465,7 +490,7 @@ module.exports = grammar({
       'end',
     ),
 
-    terse_for_statement: $ => prec(2, seq(
+    terse_for_statement: $ => prec(4, seq(
       'for',
       $._for_names,
       '(',
@@ -658,7 +683,7 @@ module.exports = grammar({
         ),
       ),
       optional($._case_item_statements),
-      prec(1, choice(
+      prec(2, choice(
         // `b &;;`: a background command ending the item (the & is folded
         // into the termination token, longer than the `&;` terminator)
         field('termination', choice(';;', alias(/&[|!]?[ \t]*;;/, ';;'))),
@@ -678,7 +703,7 @@ module.exports = grammar({
       repeat(seq('|', field('value', choice($._literal, $._extglob_blob)))),
       ')',
       optional($._case_item_statements),
-      optional(prec(1, choice(
+      optional(prec(2, choice(
         // `b &;;`: a background command ending the item (the & is folded
         // into the termination token, longer than the `&;` terminator)
         field('termination', choice(';;', alias(/&[|!]?[ \t]*;;/, ';;'))),
@@ -692,42 +717,78 @@ module.exports = grammar({
       ))),
     ),
 
-    function_definition: $ => prec(4, prec.right(seq(
-      choice(
-        seq(
-          'function',
-          // Names may be built from expansions: function $w-by-keymap { }.
-          // No name: an anonymous function, run where it's defined.
-          repeat(field('name', choice(
-            $._word_or_word_with_colon,
-            $.variable_ref,
-            $.expansion,
-            alias($._function_expansion_name, $.concatenation),
-          ))),
-          optional(seq(
-             '(', ')')),
-        ),
-        seq(
-          // zinit::setup() :helper() a.b(): the scanner reads a name made of
-          // several pieces whole when '()' follows it.
-          field('name', optional(choice(
-            $._word_or_word_with_colon,
-            alias($._function_name, $.word),
-          ))),
-          '(', ')',
-        ),
-      ),
-      field(
-        'body',
+    function_definition: $ => prec(8, prec.right(choice(
+      seq(
         choice(
-          $.compound_statement,
-          $.subshell,
-          $.test_command,
-          $.if_statement,
+          seq(
+            'function',
+            // Names may be built from expansions: function $w-by-keymap { }.
+            repeat1(field('name', choice(
+              $._word_or_word_with_colon,
+              $.variable_ref,
+              $.expansion,
+              alias($._function_expansion_name, $.concatenation),
+            ))),
+            optional(seq('(', ')')),
+          ),
+          seq(
+            // zinit::setup() :helper() a.b(): the scanner reads a name made of
+            // several pieces whole when '()' follows it.
+            field('name', choice(
+              $._word_or_word_with_colon,
+              alias($._function_name, $.word),
+            )),
+            '(', ')',
+          ),
+        ),
+        field('body', $._function_body),
+        field('redirect', optional($._redirect)),
+      ),
+      seq(
+        choice(seq('(', ')'), seq('function', optional(seq('(', ')')))),
+        field('body', $._function_body),
+        $._anonymous_function_body_end,
+        optional($._anonymous_function_tail),
+      ),
+    ))),
+
+    _function_body: $ => choice(
+      $.compound_statement,
+      $.subshell,
+      $.test_command,
+      $.if_statement,
+    ),
+
+    _anonymous_function_tail: $ => prec.right(8, seq(
+      choice(
+        field('argument', $._literal),
+        field('redirect', alias($._anonymous_function_file_redirect, $.file_redirect)),
+        field('redirect', $.herestring_redirect),
+      ),
+      optional($._anonymous_function_tail),
+    )),
+
+    _anonymous_function_file_redirect: $ => prec.left(choice(
+      seq(
+        field('descriptor', optional($.file_descriptor)),
+        choice(
+          seq(
+            choice('<', '>', '>>', '&>', '&>>', '<&', '>&', '>|',
+              '<>', '>!', '>>|', '>>!', '&>|', '&>!', '&>>|', '&>>!'),
+            field('destination', $._literal),
+          ),
+          choice('<&-', '>&-'),
         ),
       ),
-      field('redirect', optional($._redirect)),
-    ))),
+      seq(
+        field('descriptor', alias($._named_fd_with_operator, $.file_descriptor)),
+        field('destination', $._literal),
+      ),
+      field('descriptor', alias(token(prec(2, seq(
+        /\{[A-Za-z_][A-Za-z0-9_]*\}/,
+        choice('<&-', '>&-'),
+      ))), $.file_descriptor)),
+    )),
 
     // function $w-by-keymap { }: a name that starts with an expansion.
     // Narrower than concatenation so `function f() { }` still sees its ().
@@ -736,7 +797,7 @@ module.exports = grammar({
       repeat1(seq($._concat, choice($.word, $.variable_ref, $.expansion))),
     ),
 
-    compound_statement_no_always: $ => prec(2, seq(
+    compound_statement_no_always: $ => prec(4, seq(
       alias($._brace_start, '{'),
       optional(
         $._maybe_terminated_statement,
@@ -787,7 +848,7 @@ module.exports = grammar({
     ),
 
     // Zsh coprocess: coproc [name] command
-    coprocess_statement: $ => prec(2, seq(
+    coprocess_statement: $ => prec(4, seq(
       'coproc',
       optional(field('name', $.word)),
       field('command', $.command)
@@ -801,13 +862,18 @@ module.exports = grammar({
 
     pipeline: $ => prec.right(seq(
       $._statement_not_pipeline,
-      repeat1(seq(
-        choice('|', '|&'),
-        $._statement_not_pipeline,
-      )),
+      $._pipeline_tail,
     )),
 
-    list: $ => prec.left(-1, seq(
+    // Keep associativity on the continuation itself. A repeat1 auxiliary has
+    // an unannotated binary production that retained a path per pipe at EOF.
+    _pipeline_tail: $ => prec.left(seq(
+      optional($._pipeline_tail),
+      choice('|', '|&'),
+      $._statement_not_pipeline,
+    )),
+
+    list: $ => prec.left(-2, seq(
       $._statement,
       choice('&&', '||'),
       $._statement,
@@ -818,14 +884,14 @@ module.exports = grammar({
     negated_command: $ => seq(
       '!',
       choice(
-        prec(2, $.command),
-        prec(1, $.variable_assignment),
+        prec(4, $.command),
+        prec(2, $.variable_assignment),
         $.test_command,
         $.subshell,
       ),
     ),
 
-    test_command: $ => prec(2, seq(
+    test_command: $ => prec(4, seq(
       choice(
         seq(
           '[', 
@@ -859,19 +925,19 @@ module.exports = grammar({
       $._literal,
     ),
 
-    _test_or: $ => prec.left(1, seq(
+    _test_or: $ => prec.left(2, seq(
       field('left', $._test_condition),
       field('operator', '||'),
       field('right', $._test_condition),
     )),
 
-    _test_and: $ => prec.left(2, seq(
+    _test_and: $ => prec.left(4, seq(
       field('left', $._test_condition),
       field('operator', '&&'),
       field('right', $._test_condition),
     )),
 
-    _test_not: $ => prec.right(3, seq(
+    _test_not: $ => prec.right(6, seq(
       field('operator', '!'),
       $._test_condition,
     )),
@@ -879,20 +945,20 @@ module.exports = grammar({
     _test_group: $ => seq('(', $._test_condition, ')'),
 
     _test_unary: $ => choice(
-      prec(4, seq(
+      prec(8, seq(
         field('operator', $.test_operator),
         $._literal,
       )),
       // Completion conditions with a count: [[ -prefix 1 (f|ht)tp:// ]]
       // (zshcompwid "Completion Condition Codes"); the operand is a pattern.
-      prec(4, seq(
+      prec(8, seq(
         field('operator', $.test_operator),
         field('count', $.number),
         choice($._literal, $._test_pattern),
       )),
     ),
 
-    _test_command_binary_expression: $ => prec(5, choice(
+    _test_command_binary_expression: $ => prec(10, choice(
       seq(
         field('left', $._literal),
         field('operator', '=~'),
@@ -997,13 +1063,13 @@ module.exports = grammar({
     )),
 
     command: $ => prec.left(seq(
-      prec(4, repeat(choice(
+      prec(8, repeat(choice(
         $.variable_assignment,
         field('redirect', $._redirect),
       ))),
       field('name', $.command_name),
       choice(
-        prec(4, repeat(
+        prec(8, repeat(
           choice(
             field('argument', $._literal),
 //            prec(-1, field('argument', $._bare_dollar)),
@@ -1055,7 +1121,7 @@ module.exports = grammar({
     )),
 
     // Arithmetic expressions for parameter subscripts (avoids subscript recursion)
-    _param_arithmetic_expression: $ => prec(1, choice(
+    _param_arithmetic_expression: $ => prec(2, choice(
       $._param_arithmetic_literal,
       $.concatenation,
       alias($._param_arithmetic_unary_expression, $.unary_expression),
@@ -1070,7 +1136,7 @@ module.exports = grammar({
 
     )),
 
-    _param_arithmetic_literal: $ => prec(1, choice(
+    _param_arithmetic_literal: $ => prec(2, choice(
       $.number,
       // Nested subscript inside a subscript: ${suf[a[1]+1]}
       alias($._param_subscript, $.subscript),
@@ -1105,11 +1171,11 @@ module.exports = grammar({
 
     _param_arithmetic_unary_expression: $ => choice(
       prec(PREC.PREFIX, seq(
-        field('operator', tokenLiterals(1, '++', '--')),
+        field('operator', tokenLiterals(2, '++', '--')),
         $._param_arithmetic_expression,
       )),
       prec(PREC.UNARY, seq(
-        field('operator', tokenLiterals(1, '-', '+', '~')),
+        field('operator', tokenLiterals(2, '-', '+', '~')),
         $._param_arithmetic_expression,
       )),
       prec.right(PREC.UNARY, seq(
@@ -1223,33 +1289,92 @@ module.exports = grammar({
     )),
 
     heredoc_redirect: $ => seq(
-      field('descriptor', optional($.file_descriptor)),
-      choice('<<', '<<-'),
-      $.heredoc_start,
+      $._heredoc_declaration,
       optional(choice(
         alias($._heredoc_pipeline, $.pipeline),
         seq(
-          field('redirect', repeat1($._redirect)),
-          optional($._heredoc_expression),
+          repeat1(choice(
+            field('redirect', choice($._redirect, $.heredoc_declaration)),
+            field('argument', $._literal),
+          )),
+          optional(choice(
+            alias($._heredoc_pipeline, $.pipeline),
+            $._heredoc_expression,
+          )),
         ),
         $._heredoc_expression,
-        $._heredoc_command,
       )),
       /\n/,
-      choice($._heredoc_body, $._simple_heredoc_body),
+      repeat1(choice($._heredoc_body, $._simple_heredoc_body)),
+      $._heredoc_sequence_end,
+    ),
+
+    // Later declarations precede every body. They cannot own noncontiguous
+    // bodies; the first redirect contains the whole ordered sequence.
+    heredoc_declaration: $ => prec(2, $._heredoc_declaration),
+
+    _heredoc_declaration: $ => seq(
+      field('descriptor', optional($.file_descriptor)),
+      choice('<<', '<<-'),
+      $.heredoc_start,
     ),
 
     _heredoc_pipeline: $ => seq(
       choice('|', '|&'),
-      $._statement,
+      choice(
+        alias($._heredoc_pending_statement, $.redirected_statement),
+        $._heredoc_command,
+      ),
+      optional(choice(
+        alias($._heredoc_pipeline, $.pipeline),
+        $._heredoc_expression,
+      )),
     ),
 
     _heredoc_expression: $ => seq(
       field('operator', choice('||', '&&')),
-      field('right', $._statement),
+      field('right', choice(
+        alias($._heredoc_pending_statement, $.redirected_statement),
+        $._heredoc_command,
+      )),
+      optional(choice(
+        alias($._heredoc_pipeline, $.pipeline),
+        $._heredoc_expression,
+      )),
     ),
 
-    _heredoc_command: $ => repeat1(field('argument', $._literal)),
+    // Headers in a pending sequence cannot absorb a pipeline or drain bodies.
+    // The first redirect owns every body after the shared command-line end.
+    _heredoc_command: $ => prec(2, choice(
+      $.variable_assignment,
+      $.variable_assignments,
+      $.command,
+      $.declaration_command,
+      $.unset_command,
+      $.test_command,
+      $.negated_command,
+      $.for_statement,
+      $.foreach_statement,
+      $.terse_for_statement,
+      $.c_style_for_statement,
+      $.while_statement,
+      $.repeat_statement,
+      $.select_statement,
+      $.if_statement,
+      $.case_statement,
+      $.compound_statement,
+      $.function_definition,
+      $.subshell,
+    )),
+
+    _heredoc_pending_statement: $ => prec.right(2, seq(
+      field('body', $._heredoc_command),
+      field('redirect', choice($.heredoc_declaration, $._redirect)),
+      repeat(choice(
+        field('redirect', choice($.heredoc_declaration, $._redirect)),
+        field('argument', $._literal),
+      )),
+    )),
 
     _heredoc_body: $ => seq(
       $.heredoc_body,
@@ -1271,7 +1396,7 @@ module.exports = grammar({
       $.heredoc_end,
     ),
 
-    herestring_redirect: $ => prec.left(1, seq(
+    herestring_redirect: $ => prec.left(2, seq(
       optional(field('descriptor', $.file_descriptor)),
       '<<<',
       $._literal,
@@ -1323,11 +1448,11 @@ module.exports = grammar({
 
     unary_expression: $ => choice(
       prec(PREC.PREFIX, seq(
-        field('operator', tokenLiterals(1, '++', '--')),
+        field('operator', tokenLiterals(2, '++', '--')),
         $._expression,
       )),
       prec(PREC.UNARY, seq(
-        field('operator', tokenLiterals(1, '-', '+', '~')),
+        field('operator', tokenLiterals(2, '-', '+', '~')),
         $._expression,
       )),
       prec.right(PREC.UNARY, seq(
@@ -1374,7 +1499,7 @@ module.exports = grammar({
     ),
 
     // Regex concatenation - simple structure, complex components
-    _regex_match_concatenation: $ => prec(-1, seq(
+    _regex_match_concatenation: $ => prec(-2, seq(
       $._regex_match_literal,
       repeat1(seq(
         choice($._concat_regex, alias(/`\s*`/, '``')),
@@ -1387,26 +1512,19 @@ module.exports = grammar({
     _literal: $ => choice(
       $._primary_expression,
       $.concatenation,
-      alias(prec(-2, repeat1($._special_character)), $.word),
+      alias(prec(-4, repeat1($._special_character)), $.word),
     ),
 
     _primary_expression: $ => choice(
-      $.qualified_expression,    // qualified globs should be first
+      $._cold_primary,
       $._expansion_or_variable,
-      $.glob_pattern,
       $._word_or_word_with_colon,
       alias($.test_operator, $.word),
       alias($.escaped_open_paren, $.word),
       alias($.escaped_close_paren, $.word),
       $.string,
       $.raw_string,
-      $.translated_string,
-      $.ansi_c_string,
       $.number,
-      $.command_substitution,
-      $.process_substitution,
-      $.arithmetic_expansion,
-      $.brace_expression,
       // A '$' that can't start an expansion is literal (echo $; "%B$%b").
       alias($._literal_dollar, $.word),
     ),
@@ -1430,7 +1548,7 @@ module.exports = grammar({
       $.variable_ref,   // Fall back to $var patterns
     ),
 
-    _dollar_arithmetic_expansion: $ => prec(4, choice(
+    _dollar_arithmetic_expansion: $ => prec(8, choice(
       seq(
         alias(seq($._bare_dollar, '(('), "$(("),
         optional($.arithmetic_base),
@@ -1443,7 +1561,7 @@ module.exports = grammar({
         ']'),
     )),
 
-    arithmetic_expansion: $ => prec(4, choice(
+    arithmetic_expansion: $ => prec(8, choice(
       seq(
         choice(
           alias(seq($._bare_dollar, '(('), "$(("),
@@ -1530,7 +1648,7 @@ module.exports = grammar({
       )
     )),
 
-    qualified_expression: $ => prec(2, seq(
+    qualified_expression: $ => prec(4, seq(
       field('expression', choice(
         $.expansion,              // ${...} - can produce arrays
         $.command_substitution,   // $(...) - can produce multiple lines  
@@ -1548,7 +1666,7 @@ module.exports = grammar({
         field('pattern', $._glob_innards),
         // Flags may also appear mid-pattern: *(#i)foo, (#b)a(#B)b*
         repeat(seq(
-          field('flags', $.zsh_extended_glob_flags),
+          field('flags', alias($._immediate_glob_flags, $.zsh_extended_glob_flags)),
           field('pattern', choice($._glob_innards, $.word)),
         )),
         optional(choice(
@@ -1565,8 +1683,17 @@ module.exports = grammar({
         field('flags', $.zsh_extended_glob_flags),
         field('pattern', choice($.variable_ref, $.expansion)),
       ),
+      // Flags also turn plain literal text into a pattern: (#i)foo.
+      seq(
+        field('flags', $.zsh_extended_glob_flags),
+        field('pattern', $.word),
+        repeat(seq(
+          field('flags', alias($._immediate_glob_flags, $.zsh_extended_glob_flags)),
+          field('pattern', choice($._glob_innards, $.word)),
+        )),
+      ),
       // Words with qualifiers/modifiers (like /path/file(:h))
-      prec(1, seq(
+      prec(2, seq(
         optional(field('flags', $.zsh_extended_glob_flags)),
         field('pattern', $.word),
         choice(
@@ -1584,8 +1711,9 @@ module.exports = grammar({
 
     // Zsh extended glob flags: (#i) (#q) (#a2) etc.
     zsh_extended_glob_flags: $ => $._zsh_extended_glob_flags,
+    _immediate_glob_flags: $ => $._immediate_zsh_extended_glob_flags,
 
-    _arithmetic_expression: $ => prec(1, choice(
+    _arithmetic_expression: $ => prec(2, choice(
       $._arithmetic_literal,
       alias($._arithmetic_unary_expression, $.unary_expression),
       alias($._arithmetic_ternary_expression, $.ternary_expression),
@@ -1596,7 +1724,7 @@ module.exports = grammar({
       $.command_substitution,
     )),
 
-    _arithmetic_literal: $ => prec(1, choice(
+    _arithmetic_literal: $ => prec(2, choice(
       // Identifiers and numbers lexed for arithmetic (the scanner emits
       // _arithmetic_word in CTX_ARITHMETIC), so i++ a-b a,b split into
       // operands and operators instead of one shell word.
@@ -1631,11 +1759,11 @@ module.exports = grammar({
 
     _arithmetic_unary_expression: $ => choice(
       prec(PREC.PREFIX, seq(
-        field('operator', tokenLiterals(1, '++', '--')),
+        field('operator', tokenLiterals(2, '++', '--')),
         $._arithmetic_expression,
       )),
       prec(PREC.UNARY, seq(
-        field('operator', tokenLiterals(1, '-', '+', '~')),
+        field('operator', tokenLiterals(2, '-', '+', '~')),
         $._arithmetic_expression,
       )),
       prec.right(PREC.UNARY, seq(
@@ -1682,14 +1810,14 @@ module.exports = grammar({
     )),
 
     // 0x1F 1.5 .5 1e3 16#ff 2#1010 (zshmisc "ARITHMETIC EVALUATION")
-    _arithmetic_number: _ => token(prec(1,
+    _arithmetic_number: _ => token(prec(2,
       // (a lone '.' only matters before an expansion: .${frac} is a float)
       /0[xX][0-9A-Fa-f]+|[0-9]+#[0-9A-Za-z@_]+|([0-9]+\.?[0-9]*|\.[0-9]*)([eE][-+]?[0-9]+)?/)),
 
     // $(( [##8] x )) / $(( [#16_4] x )): output base
     arithmetic_base: _ => token(/\[##?[0-9]+(_[0-9]*)?\]/),
 
-    arithmetic_call: $ => prec(2, seq(
+    arithmetic_call: $ => prec(4, seq(
       field('name', choice($.word, alias($._arithmetic_word, $.word))),
       token.immediate('('),
       optional(seq(
@@ -1700,7 +1828,7 @@ module.exports = grammar({
     )),
 
 
-    concatenation: $ => prec(-1, 
+    concatenation: $ => prec(-2,
       seq(
       choice(
         $._primary_expression,
@@ -1720,7 +1848,7 @@ module.exports = grammar({
       optional(seq($._concat, $._peek_bare_dollar)),
     )),
 
-    _special_character: _ => token(prec(-1,
+    _special_character: _ => token(prec(-2,
       choice(token.immediate('{'), 
              token.immediate('}'), 
              token.immediate('['),
@@ -1762,7 +1890,7 @@ module.exports = grammar({
 
     string_content: _ => token(/([^"`$\\]|\\(.|\r?\n))+/),
 
-    translated_string: $ => prec(1, seq($._bare_dollar, $.string)),
+    translated_string: $ => prec(2, seq($._bare_dollar, $.string)),
 
     array: $ => seq(
       '(',
@@ -1788,16 +1916,13 @@ module.exports = grammar({
     // in part it allows subscript, 
     // but more importably, variable_name is used with
     // assignment like semantics
-    variable_ref: $ => prec.right(1, seq(
+    variable_ref: $ => prec.right(2, seq(
       alias($._bare_dollar, "$"),
       $._variable_ref,
     )),
 
-    _variable_ref: $ => prec.right(40, seq(
-      seq(
-          optional($.expansion_style),
-          choice($._special_variable_name, $._simple_variable_name)
-      ),
+    _variable_ref: $ => prec.right(80, seq(
+      $._shared_variable_name,
       optional(seq(
         '[',
         $._subscript_body,
@@ -1807,13 +1932,9 @@ module.exports = grammar({
     )),
 
     // Optional style: ${a:#$~p} / ${pages%$~suf} (glob-subst of $p)
-    dollar_variable: $ => prec.right(1, seq(
+    dollar_variable: $ => prec.right(2, seq(
       alias($._bare_dollar, "$"),
-      optional($.expansion_style),
-      choice(
-        $._simple_variable_name,
-        $._special_variable_name,
-      ),
+      $._shared_variable_name,
       // ${x//$y[1]/}: right after a parameter '[' is a subscript, as in zsh
       optional(seq('[', $._subscript_body, ']')),
     )),
@@ -1856,7 +1977,7 @@ module.exports = grammar({
     ),
 
     // Visible rule for parameter expansion defaults
-    expansion_default: $ => prec(5, seq(
+    expansion_default: $ => prec(10, seq(
       optional(field('name', $._expansion_variable_ref)),
       choice(
         seq(token.immediate('-'), field('default', $._expansion_default_value)),
@@ -1892,8 +2013,10 @@ module.exports = grammar({
         seq(token.immediate(':'), token.immediate('%'), optional(seq($._pattern_suffix_start, field('pattern', $._param_pattern)))),
         seq(token.immediate(':'), token.immediate('%%'), optional(seq($._pattern_suffix_start, field('pattern', $._param_pattern)))),
         seq(token.immediate('//'), 
-            $._pattern_start, 
-            field('pattern', $._param_pattern_no_slash),
+          choice(
+            seq($._pattern_start, field('pattern', $._param_pattern_no_slash)),
+            $._empty_substitution_pattern,
+          ),
             optional(
               seq(
                 token.immediate('/'),
@@ -1902,8 +2025,10 @@ module.exports = grammar({
             )
         ),
         seq(token.immediate('/'), 
-            $._pattern_start, 
-            field('pattern', $._param_pattern_no_slash),
+          choice(
+            seq($._pattern_start, field('pattern', $._param_pattern_no_slash)),
+            $._empty_substitution_pattern,
+          ),
             optional(
               seq(
                 token.immediate('/'),
@@ -1912,8 +2037,10 @@ module.exports = grammar({
             ),
         ),
         seq(token.immediate(':'), token.immediate('/'), 
-            $._pattern_start,
-            field('pattern', $._param_pattern_no_slash),
+          choice(
+            seq($._pattern_start, field('pattern', $._param_pattern_no_slash)),
+            $._empty_substitution_pattern,
+          ),
             optional(
               seq(
                 token.immediate('/'),
@@ -1942,7 +2069,7 @@ module.exports = grammar({
     // inside it: otherwise every context gets its own copy of the modifier
     // (and :s pattern/replacement) states, which was over a third of the
     // parse table.
-    expansion_modifier: $ => prec.right(4, seq(repeat1(choice(
+    expansion_modifier: $ => prec.right(8, seq(repeat1(choice(
       token.immediate(/:[aAce]/),
       token.immediate(/:h[0-9]*/),
       token.immediate(/:[lpPqQr]/),
@@ -1973,30 +2100,19 @@ module.exports = grammar({
       token.immediate('!'),  // ${! var} - indirect expansion
       token.immediate('+'),  // ${+ var} - exists
       // Order longer sequences first to resolve conflicts
-      prec(2, token.immediate('^^')),  // ${^^ var} - RC_EXPAND_PARAM
-      prec(1, token.immediate('^')),  // ${^ var} - RC_EXPAND_PARAM
-      prec(2, token.immediate('==')),  // ${== var} - SH_WORD_SPLIT
-      prec(1, token.immediate('=')),  // ${= var} - SH_WORD_SPLIT
-      prec(2, token.immediate('~~')),  // ${~~ var} - GLOB_SUBST
-      prec(1, token.immediate('~')),  // ${~ var} - GLOB_SUBST
+      prec(4, token.immediate('^^')), // ${^^ var} - RC_EXPAND_PARAM
+      prec(2, token.immediate('^')), // ${^ var} - RC_EXPAND_PARAM
+      prec(4, token.immediate('==')), // ${== var} - SH_WORD_SPLIT
+      prec(2, token.immediate('=')), // ${= var} - SH_WORD_SPLIT
+      prec(4, token.immediate('~~')), // ${~~ var} - GLOB_SUBST
+      prec(2, token.immediate('~')), // ${~ var} - GLOB_SUBST
       // Combinations: ${^~x} ${=~x} ${~^x} ...
-      prec(3, token.immediate(/[\^=~][\^=~]+/)),
+      prec(6, token.immediate(/[\^=~][\^=~]+/)),
     ),
 
     expansion: $ => seq(
-      prec(2, alias(seq($._bare_dollar, $._brace_start), "${")),
-      choice(
-        prec.right(10, seq(field('style', $.expansion_style), 
-             field('flags', $.expansion_flags), $._expansion_body)),
-        prec.right(10, seq(field('style', $.expansion_style), $._expansion_body)),
-        prec.left(10, seq(field('flags', $.expansion_flags), $._expansion_body)),
-        // Style after the flags, as zsh also accepts: ${(s: :)^x}, ${(j:,:)=x}
-        prec.right(11, seq(field('flags', $.expansion_flags),
-             field('style', $.expansion_style), $._expansion_body)),
-        // ${(q)} ${(l:11:: :)}: flags with no parameter (an empty value)
-        prec.left(9, field('flags', $.expansion_flags)),
-        prec.left($._expansion_body),
-      ),
+      prec(4, alias(seq($._bare_dollar, $._brace_start), '${')),
+      $._parameter_expansion_contents,
       '}',
     ),
 
@@ -2006,7 +2122,7 @@ module.exports = grammar({
     // ... and two levels for arithmetic in an argument: ${(pl:$((w-8))::-:)}
     expansion_flags: _ => token.immediate(/\(([^()]|\(([^()]|\([^()]*\))*\))+\)/),
 
-    _expansion_body: $ => prec(1, choice(
+    _expansion_body: $ => prec(2, choice(
      // HIGHEST PRIORITY: Colon operations (moved to top)
      $.expansion_with_modifier,
     
@@ -2061,7 +2177,7 @@ module.exports = grammar({
       $.arithmetic_expansion,
       $.command_substitution,   // $(echo 5) - allows ${var:$(command)}
     ),
-    _expansion_expression: $ => prec(1, seq(
+    _expansion_expression: $ => prec(2, seq(
       field('operator', immediateLiterals('=', ':=', '-', ':-', '+', ':+', '?', ':?')),
       optional(seq(
         choice(
@@ -2081,12 +2197,9 @@ module.exports = grammar({
 
     // variable_ref without trailing expansion_modifier, so that `:offset:length`
     // separators are not greedily consumed by the variable itself.
-    _expansion_max_length_variable_ref: $ => prec.left(1, seq(
+    _expansion_max_length_variable_ref: $ => prec.left(2, seq(
       alias($._bare_dollar, "$"),
-      seq(
-        optional($.expansion_style),
-        choice($._special_variable_name, $._simple_variable_name)
-      ),
+      $._shared_variable_name,
       optional(seq(
         '[',
         $._subscript_body,
@@ -2150,7 +2263,7 @@ module.exports = grammar({
       field('operator', immediateLiterals('U', 'u', 'L', 'Q', 'E', 'P', 'A', 'K', 'a', 'k')),
     ),
 
-    _concatenation_in_expansion: $ => prec(-2, seq(
+    _concatenation_in_expansion: $ => prec(-4, seq(
       choice(
         $.word,
         $.variable_name,
@@ -2182,7 +2295,7 @@ module.exports = grammar({
       )),
     )),
    
-   _concatenation_in_expansion_regex: $ => prec(-2, seq(
+    _concatenation_in_expansion_regex: $ => prec(-4, seq(
       choice(
         $.regex,
         $.dollar_variable,
@@ -2208,7 +2321,7 @@ module.exports = grammar({
       )),
     )),
  
-    _concatenation_in_expansion_regex_no_slash: $ => prec(-2, seq(
+    _concatenation_in_expansion_regex_no_slash: $ => prec(-4, seq(
       choice(
         alias($._regex_no_slash, $.regex),
         token.immediate(/\s+/),
@@ -2236,7 +2349,7 @@ module.exports = grammar({
       )),
     )),
    
-  _concatenation_in_expansion_regex_replacement: $ => prec(-2, seq(
+    _concatenation_in_expansion_regex_replacement: $ => prec(-4, seq(
       choice(
         alias($._regex_no_slash, $.regex),
         token.immediate(/\s+/),
@@ -2266,16 +2379,16 @@ module.exports = grammar({
     _raw_command_expansion: $ => seq(
       alias(seq($._bare_dollar, '('), "$("), $._statements, ')'),
 
-    command_substitution: $ => prec(1, choice(
+    command_substitution: $ => prec(2, choice(
       seq(alias(seq($._bare_dollar, '('), "$("), $._statements, ')'),
       seq(alias(seq($._bare_dollar, '('), "$("), field('redirect', $.file_redirect), ')'),
-      prec(1, seq('`', $._statements, '`')),
+      prec(2, seq('`', $._statements, '`')),
       //seq('$`', $._statements, '`'), // not legal zsh
     )),
 
     process_substitution: $ => seq(
       choice('<(', '>(',
-        prec(-1, '=(')),  // Lower precedence to allow variable assignment to win
+        prec(-2, '=(')), // Lower precedence to allow variable assignment to win
         $._statements,
       ')',
     ),
@@ -2306,12 +2419,12 @@ module.exports = grammar({
       $.string, $.raw_string, $.expansion, $.variable_ref, $.command_substitution,
     ),
 
-    comment: _ => token(prec(-20, /#[^\r\n]*/)),
+    comment: _ => token(prec(-40, /#[^\r\n]*/)),
 
     // token.immediate: a `#`-word only binds as a value when directly after
     // `=` (var=#foo); otherwise a comment on the next line was taken as the
     // value of an empty `var=` (PR #41).
-    _comment_word: _ => token.immediate(prec(-8, seq(
+    _comment_word: _ => token.immediate(prec(-16, seq(
       choice(
         noneOf(...SPECIAL_CHARACTERS),
         seq('\\', noneOf('\\s')),
@@ -2349,7 +2462,7 @@ module.exports = grammar({
 
     word: $ => $._word,
 
-    _word_with_colon: $ => prec.right(1, seq(
+    _word_with_colon: $ => prec.right(2, seq(
       $._word,
       token.immediate(':'),
       repeat1(choice(
@@ -2364,25 +2477,20 @@ module.exports = grammar({
 
     _terminator: _ => choice(';', /\n/, alias(/&([ \t]*;)?/, '&'), alias(/&!([ \t]*;)?/, '&!'), alias(/&\|([ \t]*;)?/, '&|')),
 
-    // Terminator for use inside case item bodies (between statements).
-    // Does NOT include ;; ;& ;| so they are not consumed as inter-statement
-    // separators and remain available as the explicit case item termination field.
-    _case_body_terminator: _ => choice(';', /\n/, alias(/&([ \t]*;)?/, '&'), alias(/&!([ \t]*;)?/, '&!'), alias(/&\|([ \t]*;)?/, '&|')),
-
-    // Like _statements but uses _case_body_terminator between statements so
-    // that ;; ;& ;| on a new line end the body rather than being consumed.
+    // Case items share ordinary statement terminators. Their ;; ;& ;| endings
+    // remain the case item's explicit termination/fallthrough tokens.
     // No leading repeat of terminators — whitespace/newlines before the first
     // statement are handled by extras, and we must NOT consume a leading \n
     // that is followed by ;; (which should close the case arm, not start body).
-    _case_item_statements: $ => prec(1, seq(
+    _case_item_statements: $ => prec(2, seq(
       repeat(seq(
         $._statement_or_comment,
         optional($.comment),
-        $._case_body_terminator,
+        $._terminator,
       )),
       $._statement_or_comment,
       optional($.comment),
-      optional($._case_body_terminator),
+      optional($._terminator),
     )),
     
     // Parameter-safe expression system (excludes glob_pattern)
@@ -2425,11 +2533,11 @@ module.exports = grammar({
 
     _param_unary_expression: $ => choice(
       prec(PREC.PREFIX, seq(
-        field('operator', tokenLiterals(1, '++', '--')),
+        field('operator', tokenLiterals(2, '++', '--')),
         $._param_expression,
       )),
       prec(PREC.UNARY, seq(
-        field('operator', tokenLiterals(1, '-', '+', '~')),
+        field('operator', tokenLiterals(2, '-', '+', '~')),
         $._param_expression,
       )),
       prec.right(PREC.UNARY, seq(
@@ -2543,7 +2651,7 @@ module.exports = grammar({
       alias(token.immediate(/\s+/), $.word),   // ${u:gs/+/ /}: a blank replacement
       alias($._default_word, $.word),   // ${a//x/(* }: text starting with ( ) < > | ; &
       alias($._literal_dollar, $.word),   // ${x//a/$}: a literal '$'
-      alias(prec(-2, repeat1($._special_character)), $.word),
+      alias(prec(-4, repeat1($._special_character)), $.word),
       alias($._regex_no_slash, $.regex),
       alias($._expansion_word, $.word),
       $.string, 
@@ -2555,6 +2663,41 @@ module.exports = grammar({
       $.arithmetic_expansion,   // $((expr)) - allows ${foo/a/$((n))}
       alias($._concatenation_in_expansion_regex_replacement, $.concatenation),
       $.array,
+    ),
+
+    // Share less common forms without adding a reduction to ordinary words,
+    // variable references or quotes. Keep this helper out of `inline`.
+    _cold_primary: $ => prec(1, choice(
+      $.qualified_expression,
+      $.glob_pattern,
+      $.translated_string,
+      $.ansi_c_string,
+      $.command_substitution,
+      $.process_substitution,
+      $.arithmetic_expansion,
+      $.brace_expression,
+    )),
+
+    // Share expansion internals across their surrounding shell contexts.
+    // Inline the body and parameter reference to balance the shared wrapper.
+    _parameter_expansion_contents: $ => choice(
+      prec.right(20, seq(field('style', $.expansion_style),
+        field('flags', $.expansion_flags), $._expansion_body)),
+      prec.right(20, seq(field('style', $.expansion_style), $._expansion_body)),
+      prec.left(20, seq(field('flags', $.expansion_flags), $._expansion_body)),
+      // Style after the flags: ${(s: :)^x}, ${(j:,:)=x}.
+      prec.right(22, seq(field('flags', $.expansion_flags),
+        field('style', $.expansion_style), $._expansion_body)),
+      // ${(q)} ${(l:11:: :)}: flags with no parameter (an empty value).
+      prec.left(18, field('flags', $.expansion_flags)),
+      prec.left($._expansion_body),
+    ),
+
+    // Used by ordinary, pattern and substring variable references.
+    // Inline _variable_ref to balance the shared prefix's reduction cost.
+    _shared_variable_name: $ => seq(
+      optional($.expansion_style),
+      choice($._special_variable_name, $._simple_variable_name),
     ),
   },
 });
