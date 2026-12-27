@@ -13,5 +13,5 @@ concurrency:
 
 jobs:
   regenerate:
-    uses: tree-sitter/workflows/.github/workflows/regenerate.yml@d66eebce6bd661badf0ce10f1ce8f90ea8a89279 # main
+    uses: tree-sitter/workflows/.github/workflows/regenerate.yml@ae8b0ffd17af9af54cbdbc38c6950822e6bb350d # main
     if: github.actor == 'dependabot[bot]'
